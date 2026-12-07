@@ -45,6 +45,7 @@ class GameState(str, Enum):
     MERCHANT_SELL = "merchant_sell"
     MERCHANT_BUY = "merchant_buy"
     WENTIAN_FARMING = "wentian_farming"
+    PRECISION_FARMING = "precision_farming"
     CROP_MARKET = "crop_market"
     STAR_EXPRESS = "star_express"
     SCARECROW_FARM = "scarecrow_farm"
@@ -536,6 +537,19 @@ class ScreenClassifier:
                 uid=uid,
                 ocr_count=len(boxes),
                 matched_signals=["merchant_buy_kw"],
+            )
+
+        # Precision Farming overlay (精准种植模式 — has its own top-right X close button at (1214, 46), blocks Phone button!)
+        if any(kw in all_text for kw in ("精准种植", "只挖掘")):
+            return WorldObservation(
+                state=GameState.PRECISION_FARMING,
+                confidence=0.95,
+                location="home",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["precision_farming_kw"],
             )
 
         # 问田 Farming Ability / Task App (must precede Dialogue because of cream notebook page!)

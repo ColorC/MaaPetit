@@ -137,6 +137,7 @@ def build_default_state_graph() -> StateGraph:
         GameState.MERCHANT_SELL,
         GameState.MERCHANT_BUY,
         GameState.WENTIAN_FARMING,
+        GameState.PRECISION_FARMING,
         GameState.CROP_MARKET,
         GameState.STAR_EXPRESS,
         GameState.SCARECROW_FARM,
@@ -149,6 +150,7 @@ def build_default_state_graph() -> StateGraph:
         edges.append(TransitionEdge(page, GameState.MAIN_HUD_HOME, "press:menu", "press_key", 1, "Esc/关闭按钮返回主界面"))
     edges.append(TransitionEdge(GameState.MERCHANT_SELL, GameState.MERCHANT_BUY, "click_text:买东西", "click_ui", 1, "格连商店切到购买"))
     edges.append(TransitionEdge(GameState.MERCHANT_BUY, GameState.MERCHANT_SELL, "click_text:卖东西", "click_ui", 1, "格连商店切到出售"))
+    edges.append(TransitionEdge(GameState.PRECISION_FARMING, GameState.MAIN_HUD_HOME, "click:1214,46", "click_ui", 1, "退出精准种植模式回主界面"))
     edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "click:78,70", "click_ui", 1, "点击手机关闭按钮"))
     edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "press:phone_close", "press_key", 1, "关闭手机回主界面"))
 
