@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -201,13 +202,88 @@ def _load_maafw():
     return Win32Controller, MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum, Resource, Tasker
 
 
+def resolve_mumu_adb_serial(mumu_path: str, mumu_index: int) -> tuple[str | None, str]:
+    """Query MuMuManager.exe for the live loopback ADB host:port of a MuMu 12 instance."""
+    root = Path(mumu_path)
+    candidates = [
+        root / "nx_main" / "MuMuManager.exe",
+        root / "shell" / "MuMuManager.exe",
+    ]
+    mgr = next((p for p in candidates if p.is_file()), None)
+    if mgr is None:
+        return None, f"MuMuManager.exe not found under {mumu_path}"
+    try:
+        proc = subprocess.run(
+            [str(mgr), "info", "-v", str(int(mumu_index))],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except Exception as exc:
+        return None, f"MuMuManager info failed: {exc}"
+    raw = (proc.stdout or "").strip()
+    start = raw.find("{")
+    if start < 0:
+        return None, f"MuMuManager returned non-JSON output: {raw[:200]}"
+    try:
+        data = json.loads(raw[start:])
+    except Exception as exc:
+        return None, f"MuMuManager JSON parse error: {exc}"
+    if "index" not in data and isinstance(data, dict):
+        data = next(
+            (v for v in data.values() if isinstance(v, dict) and str(v.get("index")) == str(int(mumu_index))),
+            data,
+        )
+    if not data.get("is_android_started"):
+        return None, f"MuMu#{mumu_index} Android is not started"
+    host = str(data.get("adb_host_ip") or "127.0.0.1")
+    port = int(data.get("adb_port") or 0)
+    if port < 1024:
+        return None, f"MuMu#{mumu_index} returned invalid adb_port={port}"
+    return f"{host}:{port}", ""
+
+
 def _connect_adb_controller(
     adb_path: str,
     address: str,
     *,
     mumu_path: str = "",
     mumu_index: int | None = None,
+    adb_server_port: int | None = None,
 ):
+    errors: list[str] = []
+    resolved = (address or "").strip()
+    if adb_server_port is not None and int(adb_server_port) >= 1024:
+        os.environ["ANDROID_ADB_SERVER_PORT"] = str(int(adb_server_port))
+
+    if (not resolved or resolved.lower() == "auto") and mumu_path and mumu_index is not None:
+        resolved_mumu, err = resolve_mumu_adb_serial(mumu_path, mumu_index)
+        if not resolved_mumu:
+            errors.append(err)
+            return None, None, "", errors
+        resolved = resolved_mumu
+
+    if not resolved:
+        errors.append("adb_serial is empty and no MuMu instance specified")
+        return None, None, "", errors
+
+    if adb_path and Path(adb_path).is_file() and ":" in resolved:
+        try:
+            subprocess.run(
+                [adb_path, "connect", resolved],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+        except Exception as exc:
+            errors.append(f"adb pre-connect warning ({resolved}): {exc}")
+
     _load_maafw()
     from maa.controller import AdbController
     from maa.define import MaaAdbInputMethodEnum, MaaAdbScreencapMethodEnum
@@ -225,11 +301,10 @@ def _connect_adb_controller(
                 }
             }
         }
-    errors: list[str] = []
     try:
         ctrl = AdbController(
             adb_path=adb_path,
-            address=address,
+            address=resolved,
             screencap_methods=MaaAdbScreencapMethodEnum.Default,
             input_methods=MaaAdbInputMethodEnum.Default,
             config=cfg,
@@ -238,11 +313,11 @@ def _connect_adb_controller(
         ctrl.set_screenshot_target_short_side(720)
         if ctrl.post_connection().wait().succeeded:
             method_label = f"Adb(MuMu#{mumu_index})" if cfg else "Adb"
-            return ctrl, method_label, errors
-        errors.append(f"adb connect failed ({address})")
+            return ctrl, method_label, resolved, errors
+        errors.append(f"adb connect failed ({resolved})")
     except Exception as exc:
-        errors.append(f"adb exception ({address}): {exc}")
-    return None, None, errors
+        errors.append(f"adb exception ({resolved}): {exc}")
+    return None, None, resolved, errors
 
 
 def _connect_background_controller(hwnd: int, *, read_only: bool = False):
@@ -604,6 +679,7 @@ def _capture_and_observe_adb(
     *,
     mumu_path: str = "",
     mumu_index: int | None = None,
+    adb_server_port: int | None = None,
     out_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any], Any, list[Any]]:
     from automator.states import ScreenClassifier
@@ -611,12 +687,19 @@ def _capture_and_observe_adb(
     payload: dict[str, Any] = {
         "transport": "adb_touch",
         "adb_serial": adb_serial,
+        "adb_server_port": adb_server_port,
         "mumu_index": mumu_index,
         "ok": False,
     }
-    ctrl, cap_name, errors = _connect_adb_controller(
-        adb_path, adb_serial, mumu_path=mumu_path, mumu_index=mumu_index
+    ctrl, cap_name, resolved_serial, errors = _connect_adb_controller(
+        adb_path,
+        adb_serial,
+        mumu_path=mumu_path,
+        mumu_index=mumu_index,
+        adb_server_port=adb_server_port,
     )
+    if resolved_serial:
+        payload["adb_serial"] = resolved_serial
     payload["screencap_method"] = cap_name
     payload["screencap_errors"] = errors
     if ctrl is None:
@@ -671,6 +754,7 @@ def cmd_observe(args) -> int:
             args.adb_serial,
             mumu_path=args.mumu_path,
             mumu_index=args.mumu_index,
+            adb_server_port=getattr(args, "adb_server_port", None),
             out_dir=args.out,
         )
     else:
@@ -703,12 +787,13 @@ def cmd_plan_story(args) -> int:
 
     elevated = _is_process_elevated()
     caps = describe_transport(args.transport, elevated=elevated)
-    if args.transport == "adb_touch" and getattr(args, "adb_serial", ""):
+    if args.transport == "adb_touch" and (getattr(args, "adb_serial", "") or getattr(args, "mumu_index", None) is not None):
         rc, payload, obs, _ = _capture_and_observe_adb(
             args.adb_path,
             args.adb_serial,
             mumu_path=args.mumu_path,
             mumu_index=args.mumu_index,
+            adb_server_port=getattr(args, "adb_server_port", None),
             out_dir=args.out,
         )
     else:
@@ -765,27 +850,30 @@ def cmd_run_facility(args) -> int:
 
     status: dict[str, Any] | None = None
     if args.transport == "adb_touch":
-        if not getattr(args, "adb_path", "") or not getattr(args, "adb_serial", ""):
+        if not getattr(args, "adb_path", "") or (
+            not getattr(args, "adb_serial", "") and getattr(args, "mumu_index", None) is None
+        ):
             _emit_result(
                 {
                     "action": "run-facility",
                     "ok": False,
                     "state": "adb_args_required",
-                    "reason": "使用 adb_touch 需要提供 --adb-path 与 --adb-serial（可选 --mumu-path / --mumu-index）。",
+                    "reason": "使用 adb_touch 需要提供 --adb-path 与 --adb-serial（或 --mumu-path + --mumu-index 自动解析）。",
                 },
                 args.out,
             )
             return EXIT_YIELD
-        ctrl, cap_name, errors = _connect_adb_controller(
+        ctrl, cap_name, resolved_serial, errors = _connect_adb_controller(
             args.adb_path,
             args.adb_serial,
             mumu_path=args.mumu_path,
             mumu_index=args.mumu_index,
+            adb_server_port=getattr(args, "adb_server_port", None),
         )
         if ctrl is None:
             _emit_result({"action": "run-facility", "ok": False, "state": "adb_connect_failed", "errors": errors}, args.out)
             return EXIT_YIELD
-        backend: Any = AdbTouchBackend(controller=ctrl, serial=args.adb_serial)
+        backend: Any = AdbTouchBackend(controller=ctrl, serial=resolved_serial)
     else:
         status = inspect_window_status()
         if not status["found"] or status["minimized"]:
@@ -876,7 +964,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_obs = sub.add_parser("observe", help="Read-only 24-state screen classification + quest/HUD/badge telemetry")
     p_obs.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
     p_obs.add_argument("--adb-path", default="")
-    p_obs.add_argument("--adb-serial", default="")
+    p_obs.add_argument("--adb-serial", default="auto")
+    p_obs.add_argument("--adb-server-port", type=int, default=None)
     p_obs.add_argument("--mumu-path", default="")
     p_obs.add_argument("--mumu-index", type=int, default=None)
     p_obs.add_argument("--out", type=Path, default=None)
@@ -889,7 +978,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ps = sub.add_parser("plan-story", help="Observe current HUD quest and generate story state-machine plan")
     p_ps.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
     p_ps.add_argument("--adb-path", default="")
-    p_ps.add_argument("--adb-serial", default="")
+    p_ps.add_argument("--adb-serial", default="auto")
+    p_ps.add_argument("--adb-server-port", type=int, default=None)
     p_ps.add_argument("--mumu-path", default="")
     p_ps.add_argument("--mumu-index", type=int, default=None)
     p_ps.add_argument("--out", type=Path, default=None)
@@ -908,7 +998,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead"])
     p_rf.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
     p_rf.add_argument("--adb-path", default="")
-    p_rf.add_argument("--adb-serial", default="")
+    p_rf.add_argument("--adb-serial", default="auto")
+    p_rf.add_argument("--adb-server-port", type=int, default=None)
     p_rf.add_argument("--mumu-path", default="")
     p_rf.add_argument("--mumu-index", type=int, default=None)
     p_rf.add_argument("--blueprint", type=Path, default=None)

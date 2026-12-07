@@ -384,6 +384,54 @@ class GameplayFacilitiesTests(unittest.TestCase):
             self.assertEqual(res2["placed_now"], ["lamp-2"])
             self.assertEqual(res2["completed_total"], 2)
 
+    def test_splash_eula_and_mumu_dynamic_adb_resolution(self):
+        from unittest.mock import patch
+        import headless
+
+        clf = ScreenClassifier()
+        splash = clf.classify(
+            None,
+            [
+                OCRBox("抵制不良游戏，拒绝盗版游戏，注意自我保护，谨防受骗上当。", (116, 596, 1038, 19)),
+                OCRBox("CNRELAndroid1.0.0_R1661945", (21, 701, 373, 17)),
+            ],
+        )
+        self.assertEqual(splash.state, GameState.LOADING)
+
+        eula = clf.classify(
+            None,
+            [
+                OCRBox("用户协议和隐私政策提示", (460, 158, 360, 32)),
+                OCRBox("拒绝", (412, 504, 80, 45)),
+                OCRBox("接受", (786, 505, 76, 41)),
+            ],
+        )
+        self.assertEqual(eula.state, GameState.LOGIN_SCREEN)
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = Path(td) / "nx_main" / "MuMuManager.exe"
+            mgr.parent.mkdir(parents=True)
+            mgr.write_text("", encoding="utf-8")
+
+            fake_proc = type(
+                "P",
+                (),
+                {
+                    "stdout": json.dumps(
+                        {
+                            "index": "1",
+                            "is_android_started": True,
+                            "adb_host_ip": "127.0.0.1",
+                            "adb_port": 16417,
+                        }
+                    )
+                },
+            )()
+            with patch.object(headless.subprocess, "run", return_value=fake_proc):
+                serial, err = headless.resolve_mumu_adb_serial(td, 1)
+            self.assertEqual(serial, "127.0.0.1:16417")
+            self.assertEqual(err, "")
+
 
 if __name__ == "__main__":
     unittest.main()

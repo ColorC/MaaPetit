@@ -357,8 +357,29 @@ class ScreenClassifier:
                 matched_signals=signals,
             )
 
-        # 3. Login / title screen
-        if any(kw in all_text for kw in ("进入游戏", "点击进入", "登录账号", "切换账号", "开始游戏")):
+        # 3. Startup splash / health notice & Login / EULA / title screen
+        if any(kw in all_text for kw in ("抵制不良游戏", "适度游戏益脑", "防沉迷自律公约")):
+            return WorldObservation(
+                state=GameState.LOADING,
+                confidence=0.95,
+                location="ui",
+                cursor_locked=False,
+                ocr_count=len(boxes),
+                matched_signals=["splash_health_notice"],
+            )
+        if any(
+            kw in all_text
+            for kw in (
+                "进入游戏",
+                "点击进入",
+                "登录账号",
+                "切换账号",
+                "开始游戏",
+                "用户协议和隐私政策提示",
+                "手机号注册/登录",
+                "账号密码",
+            )
+        ):
             return WorldObservation(
                 state=GameState.LOGIN_SCREEN,
                 confidence=0.93,
