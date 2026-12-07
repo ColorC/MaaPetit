@@ -231,6 +231,26 @@ def _has_red_or_orange_badge(frame: np.ndarray | None, roi: tuple[int, int, int,
     return int(cv2.countNonZero(cv2.bitwise_or(m1, m2))) >= 22
 
 
+def _has_live_top_right_backpack_icon(frame: np.ndarray | None) -> bool:
+    """True when the golden-orange HUD Backpack icon is drawn live at top-right (1198..1248, 18..68).
+
+    Empirically verified across 15 live Android captures:
+    - Live Overworld HUD & Phone overlay: 0.714 - 0.869 warm-orange ratio
+    - Every closeable overlay (X button at 1214,46: PrecisionFarming/Backpack/Merchant/Memo/Map/Wentian/Mail/Events/Dialogue): 0.000 - 0.291
+    """
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 70 or frame.shape[1] < 1250:
+        return False
+    patch = frame[18:68, 1198:1248]
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    orange = (
+        (hsv[:, :, 0] >= 10)
+        & (hsv[:, :, 0] <= 28)
+        & (hsv[:, :, 1] >= 100)
+        & (hsv[:, :, 2] >= 140)
+    )
+    return float(np.mean(orange)) >= 0.55
+
+
 def _extract_quest_hud(boxes: Sequence[OCRBox]) -> QuestHudInfo | None:
     """Extract left-side tracked quest title and objective from HUD boxes."""
     has_boxes = any(b.box != (0, 0, 0, 0) for b in boxes)
@@ -485,10 +505,13 @@ class ScreenClassifier:
             and tracked_quest_early.current is not None
             and tracked_quest_early.total is not None
         )
+        live_hud_backpack_icon = _has_live_top_right_backpack_icon(frame)
         live_hud_over_ghost = (
             (quest_has_progress and not phone_header_live)
             or (ping_ms is not None and not phone_header_live)
+            or (live_hud_backpack_icon and not phone_header_live)
         )
+        overlay_blocked_by_hud = live_hud_backpack_icon or (has_coords and top_right_hud_hits >= 2)
 
         # Live right-side NPC dialogue choice pills (hidden when top-right HUD or live ping HUD is active on overworld!)
         live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
@@ -496,7 +519,7 @@ class ScreenClassifier:
             len(live_choice_pills) >= 2
             and not cursor_locked
             and not live_hud_over_ghost
-            and not (has_coords and top_right_hud_hits >= 2)
+            and not overlay_blocked_by_hud
         ):
             return WorldObservation(
                 state=GameState.DIALOGUE_CHOICE,
@@ -511,7 +534,7 @@ class ScreenClassifier:
             )
 
         # Merchant Sell / Buy panel (格连商店 / 买东西 / 选择出售物品 — must precede generic Backpack!)
-        if not (has_coords and top_right_hud_hits >= 2) and (
+        if not overlay_blocked_by_hud and (
             any(kw in all_text for kw in ("选择出售物品", "确认出售", "全部出售"))
             or ("格连商店" in all_text and "买东西" in all_text)
         ):
@@ -525,7 +548,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["merchant_sell_kw"],
             )
-        if not (has_coords and top_right_hud_hits >= 2) and (
+        if not overlay_blocked_by_hud and (
             "格连商店" in all_text and any(kw in all_text for kw in ("卖东西", "购买", "今日货品", "货品"))
         ):
             return WorldObservation(
@@ -539,8 +562,8 @@ class ScreenClassifier:
                 matched_signals=["merchant_buy_kw"],
             )
 
-        # Precision Farming overlay (精准种植模式 — has its own top-right X close button at (1214, 46), blocks Phone button!)
-        if any(kw in all_text for kw in ("精准种植", "只挖掘")):
+        # Precision Farming overlay (精准种植模式 — has top-right X close button at (1214,46), never shows golden Backpack icon!)
+        if not live_hud_backpack_icon and any(kw in all_text for kw in ("精准种植", "只挖掘")):
             return WorldObservation(
                 state=GameState.PRECISION_FARMING,
                 confidence=0.95,
@@ -553,7 +576,7 @@ class ScreenClassifier:
             )
 
         # 问田 Farming Ability / Task App (must precede Dialogue because of cream notebook page!)
-        if any(kw in all_text for kw in ("种植能力", "种植课题", "星球已种植耕地")) and not live_hud_over_ghost:
+        if any(kw in all_text for kw in ("种植能力", "种植课题", "星球已种植耕地")) and not live_hud_over_ghost and not live_hud_backpack_icon:
             return WorldObservation(
                 state=GameState.WENTIAN_FARMING,
                 confidence=0.95,
@@ -566,7 +589,7 @@ class ScreenClassifier:
             )
 
         # Backpack panel (covers TOP_RIGHT_HUD_ROI when genuinely open; never triggers when top-right HUD is on top)
-        if not (has_coords and top_right_hud_hits >= 2) and (
+        if not overlay_blocked_by_hud and (
             any(kw in all_text for kw in ("默认顺序", "便携餐食包"))
             or ("背包" in all_text and any(kw in all_text for kw in ("全部", "工具", "家具", "材料", "整理", "消耗品")))
         ):
@@ -850,7 +873,7 @@ class ScreenClassifier:
         hud_score = hud_anchors
         if tracked_quest_preview is not None and (hud_anchors >= 1 or (quest_has_progress and ping_ms is not None)):
             hud_score += 2
-        if ping_ms is not None and uid and not phone_header_live:
+        if (ping_ms is not None and uid and not phone_header_live) or (live_hud_backpack_icon and not phone_header_live):
             hud_score += 2
         if hud_score >= 2 or cursor_locked:
             in_bazaar = ("街市导览" in all_text) or ("离开" in all_text and "F5" in all_text)
