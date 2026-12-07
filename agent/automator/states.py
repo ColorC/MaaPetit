@@ -494,11 +494,7 @@ class ScreenClassifier:
             _CLOCK_RE.match(b.text.strip()) and (not has_coords or b.in_roi((110, 30, 180, 85)))
             for b in boxes
         )
-        phone_profile_present = has_coords and any(
-            "UID" in b.text.upper() and b.in_roi((110, 100, 280, 95))
-            for b in boxes
-        )
-        phone_header_live = phone_clock_present or phone_profile_present
+        phone_header_live = phone_clock_present
         tracked_quest_early = _extract_quest_hud(boxes)
         quest_has_progress = bool(
             tracked_quest_early is not None
