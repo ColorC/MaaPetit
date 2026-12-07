@@ -17,6 +17,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import datetime as dt
+import gc
 import json
 import os
 from pathlib import Path
@@ -364,12 +365,22 @@ def _connect_adb_controller(
                 }
             }
         }
+    sc_method = (
+        getattr(MaaAdbScreencapMethodEnum, "EmulatorExtras", MaaAdbScreencapMethodEnum.Default)
+        if cfg
+        else MaaAdbScreencapMethodEnum.Default
+    )
+    in_method = (
+        getattr(MaaAdbInputMethodEnum, "EmulatorExtras", MaaAdbInputMethodEnum.Default)
+        if cfg
+        else MaaAdbInputMethodEnum.Default
+    )
     try:
         ctrl = AdbController(
             adb_path=adb_path,
             address=resolved,
-            screencap_methods=MaaAdbScreencapMethodEnum.Default,
-            input_methods=MaaAdbInputMethodEnum.Default,
+            screencap_methods=sc_method,
+            input_methods=in_method,
             config=cfg,
             agent_path=str(agent_bin) if agent_bin.is_dir() else AdbController.AGENT_BINARY_PATH,
         )
@@ -806,6 +817,11 @@ def _capture_and_observe_adb(
         payload["ocr_boxes"] = [{"text": b.text, "box": list(b.box), "score": round(b.score, 3)} for b in ocr_boxes[:40]]
         payload["ok"] = True
         payload["state"] = "ok"
+        # Destroy MaaFramework C++ handles while private ADB server & env are still active
+        tasker = None
+        res = None
+        ctrl = None
+        gc.collect()
         return EXIT_OK, payload, obs, ocr_boxes
 
 
@@ -1009,6 +1025,12 @@ def cmd_run_facility(args) -> int:
             or out.get("phase") == "blocked_capability"
         )
         _emit_result(payload, args.out)
+        engine = None
+        backend = None
+        tasker = None
+        res = None
+        ctrl = None
+        gc.collect()
         if payload["ok"]:
             return EXIT_OK
         return EXIT_YIELD if blocked else EXIT_FAIL
