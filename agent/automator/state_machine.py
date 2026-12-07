@@ -81,7 +81,6 @@ def build_default_state_graph() -> StateGraph:
             TransitionEdge(hud, GameState.PHONE_MENU, "press:phone", "press_key", 1, "打开手机"),
             TransitionEdge(hud, GameState.ACTIVITY_CENTER, "press:events", "press_key", 1, "打开活动中心"),
             TransitionEdge(hud, GameState.BACKPACK, "press:backpack", "press_key", 1, "打开背包"),
-            TransitionEdge(hud, GameState.MEMO_QUEST_LOG, "press:memo", "press_key", 1, "打开备忘录/任务日志"),
             TransitionEdge(hud, GameState.FOOTPRINTS_BOOK, "press:footprints", "press_key", 1, "打开络米足迹"),
             TransitionEdge(hud, GameState.TOOL_WHEEL, "press:tool_ring", "press_key", 1, "打开工具环"),
         ])

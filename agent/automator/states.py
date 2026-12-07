@@ -470,9 +470,14 @@ class ScreenClassifier:
             if kw in top_right_hud_text
         )
         phone_clock_present = any(
-            _CLOCK_RE.match(b.text.strip()) and (not has_coords or b.in_roi((110, 30, 180, 80)))
+            _CLOCK_RE.match(b.text.strip()) and (not has_coords or b.in_roi((110, 30, 180, 85)))
             for b in boxes
         )
+        phone_profile_present = has_coords and any(
+            "UID" in b.text.upper() and b.in_roi((110, 100, 280, 95))
+            for b in boxes
+        )
+        phone_header_live = phone_clock_present or phone_profile_present
         tracked_quest_early = _extract_quest_hud(boxes)
         quest_has_progress = bool(
             tracked_quest_early is not None
@@ -480,8 +485,8 @@ class ScreenClassifier:
             and tracked_quest_early.total is not None
         )
         live_hud_over_ghost = (
-            (quest_has_progress and not phone_clock_present)
-            or (ping_ms is not None and not phone_clock_present)
+            (quest_has_progress and not phone_header_live)
+            or (ping_ms is not None and not phone_header_live)
         )
 
         # Live right-side NPC dialogue choice pills (hidden when top-right HUD or live ping HUD is active on overworld!)
@@ -831,7 +836,7 @@ class ScreenClassifier:
         hud_score = hud_anchors
         if tracked_quest_preview is not None and (hud_anchors >= 1 or (quest_has_progress and ping_ms is not None)):
             hud_score += 2
-        if ping_ms is not None and uid and not phone_clock_present:
+        if ping_ms is not None and uid and not phone_header_live:
             hud_score += 2
         if hud_score >= 2 or cursor_locked:
             in_bazaar = ("街市导览" in all_text) or ("离开" in all_text and "F5" in all_text)
