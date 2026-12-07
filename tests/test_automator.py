@@ -127,24 +127,19 @@ class CapabilitiesTests(unittest.TestCase):
                 return self
 
         class _Ctrl:
-            def post_touch_down(self, idx, x, y, p):
-                calls.append(("down", idx, x, y))
-                return _Job()
-
-            def post_touch_move(self, idx, x, y, p):
-                calls.append(("move", idx, x, y))
-                return _Job()
-
-            def post_touch_up(self, idx):
-                calls.append(("up", idx))
+            def post_swipe(self, x1, y1, x2, y2, dur):
+                calls.append(("swipe", x1, y1, x2, y2, dur))
                 return _Job()
 
         adb = AdbTouchBackend(controller=_Ctrl())
-        ok = adb.move_3d(1.0, 0.0, duration_s=0.01)
+        ok = adb.move_3d(1.0, 0.0, duration_s=0.5)
         self.assertTrue(ok)
-        self.assertEqual(calls[0][0], "down")
-        self.assertEqual(calls[1], ("move", 1, 357, 520))
-        self.assertEqual(calls[2], ("up", 1))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "swipe")
+        self.assertGreater(calls[0][3], calls[0][1])  # moving right (+X)
+        self.assertEqual(calls[0][2], 520)
+        self.assertEqual(calls[0][4], 520)
+        self.assertEqual(calls[0][5], 500)
 
 
 class ScreenClassifierTests(unittest.TestCase):
@@ -568,6 +563,89 @@ class GameplayFacilitiesTests(unittest.TestCase):
                 serial, err = headless.resolve_mumu_adb_serial(td, 1)
             self.assertEqual(serial, "127.0.0.1:16417")
             self.assertEqual(err, "")
+
+    def test_autonomous_facilities_beacon_merchant_farming_and_autopilot(self):
+        from automator.farming_facility import parse_wentian_ocr
+        from automator.merchant_facility import (
+            MerchantAndShopFacility,
+            detect_occupied_grid_slots,
+            extract_coin_balance,
+        )
+        from automator.navigator import detect_cyan_beacon, extract_map_pins
+        from automator.player_loop import classify_memo_quest
+
+        # 1. Cyan 3D beacon detection with frame-diff ghost suppression
+        prev = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # Old ghost cyan circle at (500, 200)
+        prev[185:215, 485:515] = (235, 220, 40)  # BGR cyan (H~93)
+        cur = prev.copy()
+        # New live cyan circle moved to (900, 260)
+        cur[245:275, 885:915] = (235, 220, 40)
+        bcn = detect_cyan_beacon(cur, prev)
+        self.assertIsNotNone(bcn)
+        self.assertEqual(bcn[2], "fresh")
+        self.assertAlmostEqual(bcn[0], 900, delta=6)
+        self.assertAlmostEqual(bcn[1], 260, delta=6)
+
+        # 2. Map pin extraction
+        pxy, txy = extract_map_pins(
+            [OCRBox("Oxyoda", (810, 310, 80, 26)), OCRBox("格连", (610, 305, 55, 26))],
+            "格连",
+        )
+        self.assertEqual(pxy, (850, 323))
+        self.assertEqual(txy, (637, 352))
+
+        # 3. Merchant grid slot occupancy + yellow padlock skip + coin balance + safe category guard
+        grid_frame = np.full((720, 1280, 3), (222, 232, 236), dtype=np.uint8)  # uniform cream background
+        # Paint 1 unlocked colorful creature in slot (875, 115)
+        grid_frame[95:135, 855:895] = (40, 130, 220)
+        # Paint 1 locked item in slot (955, 115) with yellow padlock at bottom-left
+        grid_frame[95:135, 935:975] = (60, 180, 90)
+        grid_frame[119:147, 923:951] = (20, 210, 245)  # BGR yellow padlock
+        slots = detect_occupied_grid_slots(grid_frame, skip_locked=True)
+        self.assertEqual(slots, [(875, 115)])
+        self.assertEqual(extract_coin_balance([OCRBox("1,450", (1070, 18, 70, 30))]), 1450)
+
+        # Safety guard refuses selling protected 消耗品 category
+        dummy_engine = StateMachineEngine(FakeFullBackend(lambda k, a: None), lambda _f: [])
+        guard = MerchantAndShopFacility().sell_category_items(dummy_engine, category="消耗品", max_count=5)
+        self.assertFalse(guard.ok)
+        self.assertIn("安全护栏", guard.detail)
+
+        # 4. 问田 farming OCR parser
+        farm = parse_wentian_ocr(
+            [
+                OCRBox("种植能力"),
+                OCRBox("等级2"),
+                OCRBox("星球已种植耕地：17/35"),
+                OCRBox("在星球收获20个作物（0/20）"),
+                OCRBox("进行中"),
+            ]
+        )
+        self.assertEqual(farm.farming_level, 2)
+        self.assertEqual((farm.planted_plots, farm.max_plots, farm.empty_plot_quota), (17, 35, 18))
+        self.assertEqual((farm.task_current, farm.task_total), (0, 20))
+
+        # 5. Memo quest autonomous goal classification (actionable vs cross-day deferred)
+        q_sell = classify_memo_quest("故事备忘", "各种赚钱小妙招", ["向格连出售生物（0/10）", "完成一次高价收购家具（0/1）"])
+        self.assertEqual(q_sell.action_kind, "sell_creatures")
+        self.assertEqual(q_sell.target_npc, "格连")
+        self.assertEqual(q_sell.remaining_count, 10)
+
+        q_cross = classify_memo_quest("故事备忘", "云果的种植小课堂", ["跨天", "等待明天，收获水稻"])
+        self.assertTrue(q_cross.cross_day)
+        self.assertEqual(q_cross.action_kind, "deferred_cross_day")
+
+        q_talk = classify_memo_quest("生活备忘", "提升友邻亲密度", ["与莫白聊一聊，已定居的友邻"])
+        self.assertEqual(q_talk.action_kind, "talk_npc")
+        self.assertEqual(q_talk.target_npc, "莫白")
+
+        # 6. ScreenClassifier new states: MERCHANT_SELL & WENTIAN_FARMING
+        clf = ScreenClassifier()
+        s_sell = clf.classify(None, [OCRBox("格连商店"), OCRBox("买东西"), OCRBox("选择出售物品"), OCRBox("默认顺序")])
+        self.assertEqual(s_sell.state, GameState.MERCHANT_SELL)
+        s_farm = clf.classify(None, [OCRBox("种植能力"), OCRBox("种植课题"), OCRBox("星球已种植耕地：17/35")])
+        self.assertEqual(s_farm.state, GameState.WENTIAN_FARMING)
 
 
 if __name__ == "__main__":

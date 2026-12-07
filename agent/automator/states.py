@@ -42,6 +42,9 @@ class GameState(str, Enum):
     MEMO_QUEST_LOG = "memo_quest_log"
     TOOL_WHEEL = "tool_wheel"
     SHOP_CURIO = "shop_curio"
+    MERCHANT_SELL = "merchant_sell"
+    MERCHANT_BUY = "merchant_buy"
+    WENTIAN_FARMING = "wentian_farming"
     CROP_MARKET = "crop_market"
     STAR_EXPRESS = "star_express"
     SCARECROW_FARM = "scarecrow_farm"
@@ -255,6 +258,66 @@ def _extract_quest_hud(boxes: Sequence[OCRBox]) -> QuestHudInfo | None:
     return QuestHudInfo(title=texts[0])
 
 
+def detect_dark_interact_pills(
+    frame: np.ndarray | None,
+    boxes: Sequence[OCRBox],
+    *,
+    roi: tuple[int, int, int, int] = (480, 250, 620, 310),
+) -> list[OCRBox]:
+    """Detect live right-center dark charcoal interact pills (`[NPC名]` / `[采集]` / `[收获]`)."""
+    ignore = {"UID", "背包", "活动中心", "星海唤舟", "星海喚舟", "络米足迹", "星湾", "新", "F", "Tab", "E"}
+    hits: list[OCRBox] = []
+    for b in sorted(boxes, key=lambda item: (item.y, item.x)):
+        txt = b.text.strip()
+        if not txt or len(txt) > 14 or txt in ignore or "UID" in txt.upper():
+            continue
+        if b.box != (0, 0, 0, 0) and not b.in_roi(roi):
+            continue
+        if frame is not None and frame.ndim == 3 and b.box != (0, 0, 0, 0):
+            cx, cy = b.center
+            px0, py0 = max(0, b.x - 30), max(0, cy - 16)
+            px1, py1 = min(frame.shape[1], b.x + b.w + 30), min(frame.shape[0], cy + 16)
+            patch = frame[py0:py1, px0:px1]
+            if patch.size > 0:
+                gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+                dark_ratio = float(np.mean((gray >= 18) & (gray <= 92)))
+                if dark_ratio < 0.28:
+                    continue
+        hits.append(b)
+    return hits
+
+
+def detect_dialogue_choice_pills(
+    frame: np.ndarray | None,
+    boxes: Sequence[OCRBox],
+    *,
+    roi: tuple[int, int, int, int] = (820, 80, 440, 420),
+) -> list[OCRBox]:
+    """Detect live right-hand dialogue choice pills (yellow highlighted or dark charcoal)."""
+    ignore = {"活动中心", "星海唤舟", "星海喚舟", "络米足迹", "星湾", "背包", "新", "区域负荷显示", "寻找", "取消寻找"}
+    pills: list[OCRBox] = []
+    for b in sorted(boxes, key=lambda item: (item.y, item.x)):
+        txt = b.text.strip()
+        if len(txt) < 2 or len(txt) > 20 or txt in ignore or "UID" in txt.upper():
+            continue
+        if b.box != (0, 0, 0, 0) and not b.in_roi(roi):
+            continue
+        if frame is not None and frame.ndim == 3 and b.box != (0, 0, 0, 0):
+            cx, cy = b.center
+            px0, py0 = max(0, b.x - 24), max(0, cy - 18)
+            px1, py1 = min(frame.shape[1], b.x + b.w + 24), min(frame.shape[0], cy + 18)
+            patch = frame[py0:py1, px0:px1]
+            if patch.size > 0:
+                gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                dark = float(np.mean((gray >= 18) & (gray <= 92)))
+                yellow = float(np.mean((hsv[:, :, 0] >= 16) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 170)))
+                if dark < 0.25 and yellow < 0.25:
+                    continue
+        pills.append(b)
+    return pills
+
+
 def _extract_interact_prompt(boxes: Sequence[OCRBox], frame: np.ndarray | None) -> InteractPrompt | None:
     """Detect right-center `[F] <Target>` dark interaction pill."""
     has_boxes = any(b.box != (0, 0, 0, 0) for b in boxes)
@@ -421,6 +484,48 @@ class ScreenClassifier:
             or (ping_ms is not None and not phone_clock_present)
         )
 
+        # Merchant Sell / Buy panel (格连商店 / 买东西 / 选择出售物品 — must precede generic Backpack!)
+        if not (has_coords and top_right_hud_hits >= 2) and (
+            any(kw in all_text for kw in ("选择出售物品", "确认出售", "全部出售"))
+            or ("格连商店" in all_text and "买东西" in all_text)
+        ):
+            return WorldObservation(
+                state=GameState.MERCHANT_SELL,
+                confidence=0.95,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["merchant_sell_kw"],
+            )
+        if not (has_coords and top_right_hud_hits >= 2) and (
+            "格连商店" in all_text and any(kw in all_text for kw in ("卖东西", "购买", "今日货品", "货品"))
+        ):
+            return WorldObservation(
+                state=GameState.MERCHANT_BUY,
+                confidence=0.93,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["merchant_buy_kw"],
+            )
+
+        # 问田 Farming Ability / Task App (must precede Dialogue because of cream notebook page!)
+        if any(kw in all_text for kw in ("种植能力", "种植课题", "星球已种植耕地")):
+            return WorldObservation(
+                state=GameState.WENTIAN_FARMING,
+                confidence=0.95,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["wentian_kw"],
+            )
+
         # Backpack panel (covers TOP_RIGHT_HUD_ROI when genuinely open; never triggers when top-right HUD is on top)
         if not (has_coords and top_right_hud_hits >= 2) and (
             any(kw in all_text for kw in ("默认顺序", "便携餐食包"))
@@ -522,9 +627,9 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["mail_kw"],
             )
-        if any(kw in all_text for kw in ("树下七日七盏茶", "暖冬集雪签", "种星成长礼", "每日签到")) or (
+        if (any(kw in all_text for kw in ("树下七日七盏茶", "暖冬集雪签", "种星成长礼", "每日签到")) or (
             "活动中心" in all_text and not cursor_locked and "背包" not in all_text
-        ):
+        )) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.ACTIVITY_CENTER,
                 confidence=0.91,
@@ -535,9 +640,9 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["activity_center_kw"],
             )
-        if any(kw in all_text for kw in ("足迹手册", "每日足迹")) or (
+        if (any(kw in all_text for kw in ("足迹手册", "每日足迹")) or (
             "络米足迹" in all_text and not cursor_locked and "背包" not in all_text
-        ):
+        )) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.FOOTPRINTS_BOOK,
                 confidence=0.91,
@@ -583,7 +688,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["crop_market_kw"],
             )
-        if any(kw in all_text for kw in ("本星订单", "宇宙订单", "立即配送", "开始配送", "剩余可接订单", "配送能力", "速递费")):
+        if any(kw in all_text for kw in ("本星订单", "宇宙订单", "立即配送", "开始配送", "剩余可接订单", "配送能力", "速递费")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.STAR_EXPRESS,
                 confidence=0.93,

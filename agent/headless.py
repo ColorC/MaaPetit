@@ -924,7 +924,11 @@ def cmd_run_facility(args) -> int:
     from automator.capabilities import AdbTouchBackend, Win32StrictBackgroundBackend
     from automator.daily_facility import DailyLedger, DailyOrchestrator
     from automator.event_facility import EventAutomationFacility
+    from automator.farming_facility import FarmingFacility
     from automator.homestead import HomesteadBlueprint, HomesteadBuilderFacility, starter_island_blueprint
+    from automator.merchant_facility import MerchantAndShopFacility
+    from automator.navigator import MapBeaconNavigator
+    from automator.player_loop import AutonomousPlayerAgent
     from automator.state_machine import StateMachineEngine
     from automator.story_facility import StoryQuestFacility
 
@@ -1008,6 +1012,29 @@ def cmd_run_facility(args) -> int:
         elif args.facility == "homestead":
             bp = HomesteadBlueprint.load(args.blueprint) if args.blueprint else starter_island_blueprint()
             out = HomesteadBuilderFacility(checkpoint_path=args.checkpoint).execute_batch(engine, bp, dry_run=args.dry_run)
+        elif args.facility == "navigate":
+            target = (getattr(args, "target", "") or "格连").strip()
+            cat = (getattr(args, "category", "") or "友邻").strip()
+            out = MapBeaconNavigator().walk_to_target(engine, target, category=cat).to_dict()
+        elif args.facility == "merchant":
+            goal = (getattr(args, "goal", "") or "sell_creatures").strip()
+            merchant_name = (getattr(args, "target", "") or "格连").strip()
+            count = int(getattr(args, "count", 10) or 10)
+            fac = MerchantAndShopFacility()
+            if goal == "high_price_furniture":
+                out = fac.inspect_high_price_furniture(engine, merchant_name=merchant_name).to_dict()
+            else:
+                out = fac.sell_category_items(engine, category="生物", max_count=count, merchant_name=merchant_name).to_dict()
+        elif args.facility == "farming":
+            ledger = DailyLedger(args.ledger) if args.ledger else None
+            fac = FarmingFacility()
+            wentian = fac.inspect_and_claim_wentian(engine, ledger=ledger)
+            nearby = fac.interact_nearby_farm_plots(engine)
+            out = {"ok": bool(wentian.get("ok")), "wentian": wentian, "nearby_plots": nearby}
+        elif args.facility == "autopilot":
+            ledger = DailyLedger(args.ledger) if args.ledger else None
+            max_goals = int(getattr(args, "max_goals", 3) or 3)
+            out = AutonomousPlayerAgent().run_autopilot(engine, max_goals=max_goals, ledger=ledger)
         else:
             out = {"ok": False, "state": "unknown_facility"}
 
@@ -1087,8 +1114,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp = sub.add_parser("export-starter-blueprint", help="Export starter full-island homestead blueprint JSON")
     p_exp.add_argument("--out-file", type=Path, required=True)
 
-    p_rf = sub.add_parser("run-facility", help="Run a high-level facility (daily/events/story/homestead) via state machine")
-    p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead"])
+    p_rf = sub.add_parser("run-facility", help="Run a high-level facility (daily/events/story/homestead/navigate/merchant/farming/autopilot) via state machine")
+    p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead", "navigate", "merchant", "farming", "autopilot"])
     p_rf.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
     p_rf.add_argument("--adb-path", default="")
     p_rf.add_argument("--adb-serial", default="auto")
@@ -1099,6 +1126,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--ledger", type=Path, default=None)
     p_rf.add_argument("--checkpoint", type=Path, default=None)
     p_rf.add_argument("--tasks", default="", help="Optional comma-separated daily task_ids subset")
+    p_rf.add_argument("--target", default="", help="Target NPC/facility name for navigate/merchant (e.g. 格连/莫白)")
+    p_rf.add_argument("--category", default="友邻", help="Map tab category for navigate (友邻|设施|房屋)")
+    p_rf.add_argument("--goal", default="sell_creatures", help="Merchant goal (sell_creatures|high_price_furniture)")
+    p_rf.add_argument("--count", type=int, default=10, help="Max item count for merchant selling")
+    p_rf.add_argument("--max-goals", type=int, default=3, help="Max actionable quests executed per autopilot run")
     p_rf.add_argument("--dry-run", action="store_true")
     p_rf.add_argument("--out", type=Path, default=None)
 

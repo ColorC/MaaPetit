@@ -22,6 +22,7 @@ from .capabilities import (
 )
 from .daily_facility import DailyLedger, DailyOrchestrator, DailyPlanItem
 from .event_facility import EventAutomationFacility, EventTabClassifier, EventTabInfo
+from .farming_facility import FarmingFacility, FarmingStatus, parse_wentian_ocr
 from .homestead import (
     HomesteadBlueprint,
     HomesteadBuilderFacility,
@@ -32,6 +33,19 @@ from .homestead import (
     ZoneSpec,
     starter_island_blueprint,
 )
+from .merchant_facility import (
+    MerchantActionReport,
+    MerchantAndShopFacility,
+    detect_occupied_grid_slots,
+    extract_coin_balance,
+)
+from .navigator import (
+    MapBeaconNavigator,
+    NavigationReport,
+    detect_cyan_beacon,
+    extract_map_pins,
+)
+from .player_loop import AutonomousPlayerAgent, MemoQuestEntry, classify_memo_quest
 from .state_machine import (
     StateGraph,
     StateMachineEngine,
@@ -59,6 +73,7 @@ from .story_facility import (
 
 __all__ = [
     "AdbTouchBackend",
+    "AutonomousPlayerAgent",
     "CapabilityError",
     "DailyLedger",
     "DailyOrchestrator",
@@ -67,6 +82,8 @@ __all__ = [
     "EventAutomationFacility",
     "EventTabClassifier",
     "EventTabInfo",
+    "FarmingFacility",
+    "FarmingStatus",
     "GameState",
     "HomesteadBlueprint",
     "HomesteadBuilderFacility",
@@ -76,6 +93,11 @@ __all__ = [
     "IdleGuardedForegroundBackend",
     "InputBackend",
     "InteractPrompt",
+    "MapBeaconNavigator",
+    "MemoQuestEntry",
+    "MerchantActionReport",
+    "MerchantAndShopFacility",
+    "NavigationReport",
     "OCRBox",
     "PlacementSpec",
     "QuestHudInfo",
@@ -95,6 +117,12 @@ __all__ = [
     "WorldObservation",
     "ZoneSpec",
     "build_default_state_graph",
+    "classify_memo_quest",
     "describe_transport",
+    "detect_cyan_beacon",
+    "detect_occupied_grid_slots",
+    "extract_coin_balance",
+    "extract_map_pins",
+    "parse_wentian_ocr",
     "starter_island_blueprint",
 ]

@@ -321,19 +321,26 @@ class AdbTouchBackend(InputBackend):
             return True
         nx, ny = dx / mag, dy / mag
         cx, cy = ADB_JOYSTICK_CENTER
-        tx = int(round(cx + nx * ADB_JOYSTICK_RADIUS))
-        ty = int(round(cy - ny * ADB_JOYSTICK_RADIUS))  # screen Y goes downward
-        dur_ms = max(80, int(round(duration_s * 1000)))
+        # Start partially deflected toward direction and drag slightly past rim so fixed joystick
+        # holds full movement speed across the entire duration; post_swipe is 100% reliable on
+        # MuMu EmulatorExtras (unlike raw post_touch_down which returns ret=3).
+        sx = int(round(cx + nx * ADB_JOYSTICK_RADIUS * 0.55))
+        sy = int(round(cy - ny * ADB_JOYSTICK_RADIUS * 0.55))
+        tx = int(round(cx + nx * ADB_JOYSTICK_RADIUS * 1.05))
+        ty = int(round(cy - ny * ADB_JOYSTICK_RADIUS * 1.05))  # screen Y goes downward
+        dur_ms = max(180, int(round(duration_s * 1000)))
         if sprint:
             sp = self._key_points.get("sprint")
             if sp is not None:
                 ctrl.post_click(sp[0], sp[1]).wait()
+        if hasattr(ctrl, "post_swipe"):
+            return bool(ctrl.post_swipe(sx, sy, tx, ty, dur_ms).wait().succeeded)
         if hasattr(ctrl, "post_touch_down") and hasattr(ctrl, "post_touch_move"):
-            ctrl.post_touch_down(1, cx, cy, 1).wait()
-            ctrl.post_touch_move(1, tx, ty, 1).wait()
+            ctrl.post_touch_down(0, cx, cy, 1).wait()
+            ctrl.post_touch_move(0, tx, ty, 1).wait()
             self.sleep(max(0.05, duration_s))
-            return bool(ctrl.post_touch_up(1).wait().succeeded)
-        return bool(ctrl.post_swipe(cx, cy, tx, ty, dur_ms).wait().succeeded)
+            return bool(ctrl.post_touch_up(0).wait().succeeded)
+        return False
 
     def steer_camera(self, yaw_px: int, pitch_px: int = 0) -> bool:
         ax, ay = ADB_CAMERA_ANCHOR

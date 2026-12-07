@@ -97,6 +97,7 @@ def build_default_state_graph() -> StateGraph:
         (GameState.ENCYCLOPEDIA, "click_text:万象收藏", "打开万象收藏"),
         (GameState.SHOP_CURIO, "click_text:奇物商城", "打开奇物商城"),
         (GameState.STAR_EXPRESS, "click_text:星订单", "打开星订单"),
+        (GameState.WENTIAN_FARMING, "click_text:问田", "打开问田种植面板"),
         (GameState.MAP_OVERLAY, "click:308,560", "打开地图"),
         (GameState.MEMO_QUEST_LOG, "click_text:备忘录", "打开备忘录"),
         (GameState.HOMESTEAD_BUILD_MODE, "click_text:小栖地|星球建设", "进入小栖地/星球建设"),
@@ -133,6 +134,9 @@ def build_default_state_graph() -> StateGraph:
         GameState.BACKPACK,
         GameState.MEMO_QUEST_LOG,
         GameState.SHOP_CURIO,
+        GameState.MERCHANT_SELL,
+        GameState.MERCHANT_BUY,
+        GameState.WENTIAN_FARMING,
         GameState.CROP_MARKET,
         GameState.STAR_EXPRESS,
         GameState.SCARECROW_FARM,
@@ -143,6 +147,8 @@ def build_default_state_graph() -> StateGraph:
     for page in closeable_pages:
         edges.append(TransitionEdge(page, GameState.PHONE_MENU, "click:1214,46", "click_ui", 1, "点击右上角关闭返回"))
         edges.append(TransitionEdge(page, GameState.MAIN_HUD_HOME, "press:menu", "press_key", 1, "Esc/关闭按钮返回主界面"))
+    edges.append(TransitionEdge(GameState.MERCHANT_SELL, GameState.MERCHANT_BUY, "click_text:买东西", "click_ui", 1, "格连商店切到购买"))
+    edges.append(TransitionEdge(GameState.MERCHANT_BUY, GameState.MERCHANT_SELL, "click_text:卖东西", "click_ui", 1, "格连商店切到出售"))
     edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "click:78,70", "click_ui", 1, "点击手机关闭按钮"))
     edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "press:phone_close", "press_key", 1, "关闭手机回主界面"))
 
