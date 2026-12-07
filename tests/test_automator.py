@@ -484,6 +484,25 @@ class GameplayFacilitiesTests(unittest.TestCase):
         )
         self.assertEqual(backpack_over_ghost.state, GameState.BACKPACK)
 
+        # Live Android HUD over ghosted Backpack ("默认顺序" still in background while top-right HUD is on top)
+        hud_over_ghost_backpack = clf.classify(
+            None,
+            [
+                OCRBox("66ms", (37, 72, 53, 19)),
+                OCRBox("各种赚钱小妙招", (26, 166, 204, 35)),
+                OCRBox("向格连出售生物((0/10)", (22, 207, 260, 35)),
+                OCRBox("活动中心", (853, 67, 76, 26)),
+                OCRBox("星海唤舟", (936, 68, 73, 24)),
+                OCRBox("络米足迹", (1102, 68, 74, 24)),
+                OCRBox("背包", (1204, 72, 37, 20)),
+                OCRBox("默认顺序八", (954, 660, 111, 24)),
+                OCRBox("04895187", (218, 165, 74, 15)),
+                OCRBox("UID:104895187", (1120, 696, 124, 23)),
+            ],
+        )
+        self.assertEqual(hud_over_ghost_backpack.state, GameState.MAIN_HUD_HOME)
+        self.assertEqual(hud_over_ghost_backpack.uid, "104895187")
+
         # Genuine live Android Phone with clock 19:51 classifies as PHONE_MENU
         genuine_phone = clf.classify(
             None,

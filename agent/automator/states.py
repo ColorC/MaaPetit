@@ -309,7 +309,11 @@ class ScreenClassifier:
                 pm = _PING_RE.search(t)
                 if pm:
                     ping_ms = int(pm.group(1))
-            if not uid and ("UID" in t.upper() or (t.isdigit() and len(t) >= 8)):
+            if "UID" in t.upper():
+                um = _UID_RE.search(t)
+                if um:
+                    uid = um.group(1)
+            elif not uid and t.isdigit() and len(t) >= 8:
                 um = _UID_RE.search(t)
                 if um:
                     uid = um.group(1)
@@ -393,6 +397,15 @@ class ScreenClassifier:
         # 3.4 Pre-compute live HUD / Phone clock / Backpack / Memo signals
         # (Protects against un-cleared Android 12 ghost buffers behind live HUD / Backpack!)
         has_coords = any(b.box != (0, 0, 0, 0) for b in boxes)
+        top_right_hud_text = (
+            " | ".join(b.text for b in boxes if b.in_roi(TOP_RIGHT_HUD_ROI))
+            if has_coords
+            else all_text
+        )
+        top_right_hud_hits = sum(
+            1 for kw in ("活动中心", "星海唤舟", "星海喚舟", "络米足迹", "街市导览", "背包")
+            if kw in top_right_hud_text
+        )
         phone_clock_present = any(
             _CLOCK_RE.match(b.text.strip()) and (not has_coords or b.in_roi((110, 30, 180, 80)))
             for b in boxes
@@ -408,9 +421,10 @@ class ScreenClassifier:
             or (ping_ms is not None and not phone_clock_present)
         )
 
-        # Backpack panel (may sit over ghosted Phone + HUD on Android 12)
-        if any(kw in all_text for kw in ("默认顺序", "便携餐食包")) or (
-            "背包" in all_text and any(kw in all_text for kw in ("全部", "工具", "家具", "材料", "整理", "消耗品"))
+        # Backpack panel (covers TOP_RIGHT_HUD_ROI when genuinely open; never triggers when top-right HUD is on top)
+        if not (has_coords and top_right_hud_hits >= 2) and (
+            any(kw in all_text for kw in ("默认顺序", "便携餐食包"))
+            or ("背包" in all_text and any(kw in all_text for kw in ("全部", "工具", "家具", "材料", "整理", "消耗品")))
         ):
             return WorldObservation(
                 state=GameState.BACKPACK,
