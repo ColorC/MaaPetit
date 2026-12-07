@@ -94,11 +94,15 @@ def extract_map_pins(
     target_name: str,
 ) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
     """Return `(player_xy, target_xy)` from live `MAP_OVERLAY` OCR boxes."""
-    player_boxes = [b for b in boxes if "Oxyoda" in b.text and (b.box == (0, 0, 0, 0) or b.y < 460)]
+    player_boxes = [
+        b
+        for b in boxes
+        if b.text.strip() == "Oxyoda" and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460))
+    ]
     target_boxes = [
         b
         for b in boxes
-        if target_name in b.text and (b.box == (0, 0, 0, 0) or (b.y < 460 and b.x < 950))
+        if target_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460 and b.x < 950))
     ]
     player_xy = player_boxes[0].center if player_boxes else None
     target_xy = (target_boxes[0].center[0], target_boxes[0].center[1] + 34) if target_boxes else None
@@ -203,21 +207,62 @@ class MapBeaconNavigator:
 
         existing = [p for p in detect_dark_interact_pills(frame, boxes) if target_name in p.text]
         portrait_x: int | None = None
+        init_loc: dict[str, Any] = {}
         if not existing:
-            loc = self.locate_and_track_on_map(engine, target_name, category=category)
-            trace.append({"map_locate": loc})
-            if not loc.get("ok"):
+            init_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+            trace.append({"map_locate": init_loc})
+            if not init_loc.get("ok"):
                 return NavigationReport(False, target_name, "target_not_found_on_map", trace=trace)
-            portrait_x = loc.get("portrait_x")
+            portrait_x = init_loc.get("portrait_x")
+            # Ensure we are genuinely back on HUD before moving joystick
+            engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
             frame, boxes, obs = engine.observe()
 
         prev_frame: np.ndarray | None = None
         last_beacon: tuple[int, int] | None = None
         stall_count = 0
+        detour_sign = 1
         locked_pill: OCRBox | None = existing[0] if existing else None
 
+        # Stage 1: Long-range Map GPS approach when target is far away (> 65 map_px)
+        if locked_pill is None and init_loc.get("player_xy") and init_loc.get("target_xy"):
+            pxy, txy = init_loc["player_xy"], init_loc["target_xy"]
+            prev_pxy: list[int] | None = None
+            for gps_leg in range(1, 5):
+                dist_map = math.hypot(txy[0] - pxy[0], txy[1] - pxy[1])
+                if dist_map <= 65.0:
+                    break
+                mdx = txy[0] - pxy[0]
+                mdy = -(txy[1] - pxy[1])
+                if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 8.0:
+                    # Detour around building/river
+                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.8)
+                    detour_sign *= -1
+                    trace.append({"gps_leg": gps_leg, "action": "gps_detour"})
+                else:
+                    dur = max(0.6, min(2.4, dist_map / 52.0))
+                    engine.backend.move_3d(mdx, mdy, duration_s=dur)
+                    trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": f"gps_walk({mdx},{mdy},dur={dur:.2f})"})
+                engine.backend.sleep(0.35)
+                frame, boxes, obs = engine.observe()
+                hit = next((p for p in detect_dark_interact_pills(frame, boxes) if target_name in p.text), None)
+                if hit is not None:
+                    locked_pill = hit
+                    trace.append({"gps_leg": gps_leg, "event": "locked_interact", "text": hit.text})
+                    break
+                prev_pxy = pxy
+                re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+                if re_loc.get("player_xy") and re_loc.get("target_xy"):
+                    pxy, txy = re_loc["player_xy"], re_loc["target_xy"]
+                else:
+                    break
+
+        # Stage 2: Close-range Cyan 3D Beacon visual servoing
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
+                if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
+                    engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=3)
+                    frame, boxes, obs = engine.observe()
                 pills = detect_dark_interact_pills(frame, boxes)
                 hit = next((p for p in pills if target_name in p.text), None)
                 if hit is not None:
@@ -232,16 +277,17 @@ class MapBeaconNavigator:
                     bx, by, _mode = bcn
                     dx = bx - 640
                     dy = -(by - 385)  # screen Y down -> negative joystick Y
-                    if last_beacon is not None and math.hypot(bx - last_beacon[0], by - last_beacon[1]) < 10:
+                    if last_beacon is not None and math.hypot(bx - last_beacon[0], by - last_beacon[1]) < 12:
                         stall_count += 1
                     else:
                         stall_count = 0
                     last_beacon = (bx, by)
 
                     if stall_count >= 2:
-                        # Obstacle sidestep 90 degrees
-                        engine.backend.move_3d(-dy, dx, duration_s=0.95)
-                        step_info["action"] = "sidestep_obstacle"
+                        # Wide alternating 90-degree detour around obstacle
+                        engine.backend.move_3d(-dy * detour_sign, dx * detour_sign, duration_s=1.6)
+                        detour_sign *= -1
+                        step_info["action"] = "wide_sidestep_obstacle"
                         stall_count = 0
                     else:
                         dist = math.hypot(dx, dy)

@@ -60,26 +60,25 @@ def classify_memo_quest(tab: str, title: str, detail_lines: Sequence[str], box: 
             action_kind="deferred_cross_day",
         )
 
-    # Check creature selling objective (e.g., "向格连出售生物 (0/10)")
+    # Check creature selling objective (e.g., "向格连出售生物 (0/10)") — completed lines drop the (cur/tot) suffix!
     for line in detail_lines:
         if "出售生物" in line:
             m = _MEMO_PROG_RE.search(line)
-            rem = 10
             if m:
                 cur = int(m.group(1))
                 tot = int(m.group(2).replace(",", ""))
                 rem = max(0, tot - cur)
-            if rem > 0:
-                return MemoQuestEntry(
-                    tab=tab,
-                    title=title,
-                    objectives=objectives[:4],
-                    cross_day=False,
-                    box=box,
-                    action_kind="sell_creatures",
-                    target_npc="格连",
-                    remaining_count=rem,
-                )
+                if rem > 0:
+                    return MemoQuestEntry(
+                        tab=tab,
+                        title=title,
+                        objectives=objectives[:4],
+                        cross_day=False,
+                        box=box,
+                        action_kind="sell_creatures",
+                        target_npc="格连",
+                        remaining_count=rem,
+                    )
 
     # Check high-price furniture objective
     for line in detail_lines:
