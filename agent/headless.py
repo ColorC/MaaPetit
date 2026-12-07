@@ -13,12 +13,14 @@ Exit codes (aligned with gamedex hosting conventions):
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import datetime as dt
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -246,6 +248,62 @@ def resolve_mumu_adb_serial(mumu_path: str, mumu_index: int) -> tuple[str | None
     return f"{host}:{port}", ""
 
 
+@contextmanager
+def _private_adb_server(adb_path: str, port: int | None):
+    """Ensure a private ADB daemon on `port` is listening without leaking stdio handles.
+
+    If `port` is None or 5037 (shared server), does nothing. If `port` is already
+    listening, reuses it without stopping it on exit. Otherwise spawns
+    `adb -L tcp:<port> server nodaemon` with DEVNULL stdio and stops only the
+    process we spawned upon exit, preventing background-handle hangs in remote runners.
+    """
+    if port is None or int(port) < 1024 or int(port) == 5037:
+        yield
+        return
+    port_i = int(port)
+    prev_env = os.environ.get("ANDROID_ADB_SERVER_PORT")
+    os.environ["ANDROID_ADB_SERVER_PORT"] = str(port_i)
+
+    def _is_listening() -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port_i), timeout=0.2):
+                return True
+        except OSError:
+            return False
+
+    proc: subprocess.Popen | None = None
+    try:
+        if not _is_listening() and adb_path and Path(adb_path).is_file():
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                [adb_path, "-L", f"tcp:{port_i}", "server", "nodaemon"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                if _is_listening():
+                    break
+                time.sleep(0.1)
+        yield
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if prev_env is None:
+            os.environ.pop("ANDROID_ADB_SERVER_PORT", None)
+        else:
+            os.environ["ANDROID_ADB_SERVER_PORT"] = prev_env
+
+
 def _connect_adb_controller(
     adb_path: str,
     address: str,
@@ -272,8 +330,13 @@ def _connect_adb_controller(
 
     if adb_path and Path(adb_path).is_file() and ":" in resolved:
         try:
+            cmd = [adb_path]
+            if adb_server_port is not None and int(adb_server_port) >= 1024:
+                cmd += ["-H", "127.0.0.1", "-P", str(int(adb_server_port))]
+            cmd += ["connect", resolved]
             subprocess.run(
-                [adb_path, "connect", resolved],
+                cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -691,58 +754,59 @@ def _capture_and_observe_adb(
         "mumu_index": mumu_index,
         "ok": False,
     }
-    ctrl, cap_name, resolved_serial, errors = _connect_adb_controller(
-        adb_path,
-        adb_serial,
-        mumu_path=mumu_path,
-        mumu_index=mumu_index,
-        adb_server_port=adb_server_port,
-    )
-    if resolved_serial:
-        payload["adb_serial"] = resolved_serial
-    payload["screencap_method"] = cap_name
-    payload["screencap_errors"] = errors
-    if ctrl is None:
-        payload["state"] = "adb_connect_failed"
-        return EXIT_YIELD, payload, None, []
+    with _private_adb_server(adb_path, adb_server_port):
+        ctrl, cap_name, resolved_serial, errors = _connect_adb_controller(
+            adb_path,
+            adb_serial,
+            mumu_path=mumu_path,
+            mumu_index=mumu_index,
+            adb_server_port=adb_server_port,
+        )
+        if resolved_serial:
+            payload["adb_serial"] = resolved_serial
+        payload["screencap_method"] = cap_name
+        payload["screencap_errors"] = errors
+        if ctrl is None:
+            payload["state"] = "adb_connect_failed"
+            return EXIT_YIELD, payload, None, []
 
-    cap = ctrl.post_screencap().wait()
-    frame = ctrl.cached_image if cap.succeeded else None
-    if frame is None:
-        payload["state"] = "screencap_empty"
-        return EXIT_FAIL, payload, None, []
+        cap = ctrl.post_screencap().wait()
+        frame = ctrl.cached_image if cap.succeeded else None
+        if frame is None:
+            payload["state"] = "screencap_empty"
+            return EXIT_FAIL, payload, None, []
 
-    h, w = frame.shape[:2]
-    payload["frame_size"] = [int(w), int(h)]
-    if out_dir is not None:
-        import cv2
+        h, w = frame.shape[:2]
+        payload["frame_size"] = [int(w), int(h)]
+        if out_dir is not None:
+            import cv2
 
-        out_dir.mkdir(parents=True, exist_ok=True)
-        shot_path = out_dir / "observe.png"
-        ok_enc, buf = cv2.imencode(".png", frame)
-        if ok_enc:
-            shot_path.write_bytes(buf.tobytes())
-            payload["screenshot"] = str(shot_path)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = out_dir / "observe.png"
+            ok_enc, buf = cv2.imencode(".png", frame)
+            if ok_enc:
+                shot_path.write_bytes(buf.tobytes())
+                payload["screenshot"] = str(shot_path)
 
-    _, _, _, Resource, Tasker = _load_maafw()
-    res = Resource()
-    res.use_cpu()
-    ocr_boxes: list[Any] = []
-    if res.post_bundle(PROJECT_ROOT / "resource").wait().succeeded:
-        tasker = Tasker()
-        if tasker.bind(res, ctrl):
-            from maa.pipeline import JOCR
+        _, _, _, Resource, Tasker = _load_maafw()
+        res = Resource()
+        res.use_cpu()
+        ocr_boxes: list[Any] = []
+        if res.post_bundle(PROJECT_ROOT / "resource").wait().succeeded:
+            tasker = Tasker()
+            if tasker.bind(res, ctrl):
+                from maa.pipeline import JOCR
 
-            detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, w, h), expected=[".*"]), frame).wait().get()
-            ocr_boxes = _extract_ocr_boxes(detail)
+                detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, w, h), expected=[".*"]), frame).wait().get()
+                ocr_boxes = _extract_ocr_boxes(detail)
 
-    obs = ScreenClassifier().classify(frame, ocr_boxes)
-    payload["foreground_unchanged"] = True
-    payload["observation"] = obs.to_dict()
-    payload["ocr_boxes"] = [{"text": b.text, "box": list(b.box), "score": round(b.score, 3)} for b in ocr_boxes[:40]]
-    payload["ok"] = True
-    payload["state"] = "ok"
-    return EXIT_OK, payload, obs, ocr_boxes
+        obs = ScreenClassifier().classify(frame, ocr_boxes)
+        payload["foreground_unchanged"] = True
+        payload["observation"] = obs.to_dict()
+        payload["ocr_boxes"] = [{"text": b.text, "box": list(b.box), "score": round(b.score, 3)} for b in ocr_boxes[:40]]
+        payload["ok"] = True
+        payload["state"] = "ok"
+        return EXIT_OK, payload, obs, ocr_boxes
 
 
 def cmd_observe(args) -> int:
@@ -848,100 +912,106 @@ def cmd_run_facility(args) -> int:
     from automator.state_machine import StateMachineEngine
     from automator.story_facility import StoryQuestFacility
 
-    status: dict[str, Any] | None = None
-    if args.transport == "adb_touch":
-        if not getattr(args, "adb_path", "") or (
-            not getattr(args, "adb_serial", "") and getattr(args, "mumu_index", None) is None
-        ):
-            _emit_result(
-                {
-                    "action": "run-facility",
-                    "ok": False,
-                    "state": "adb_args_required",
-                    "reason": "使用 adb_touch 需要提供 --adb-path 与 --adb-serial（或 --mumu-path + --mumu-index 自动解析）。",
-                },
-                args.out,
-            )
-            return EXIT_YIELD
-        ctrl, cap_name, resolved_serial, errors = _connect_adb_controller(
-            args.adb_path,
-            args.adb_serial,
-            mumu_path=args.mumu_path,
-            mumu_index=args.mumu_index,
-            adb_server_port=getattr(args, "adb_server_port", None),
-        )
-        if ctrl is None:
-            _emit_result({"action": "run-facility", "ok": False, "state": "adb_connect_failed", "errors": errors}, args.out)
-            return EXIT_YIELD
-        backend: Any = AdbTouchBackend(controller=ctrl, serial=resolved_serial)
-    else:
-        status = inspect_window_status()
-        if not status["found"] or status["minimized"]:
-            _emit_result({"action": "run-facility", "ok": False, "state": "game_unavailable", "window": status}, args.out)
-            return EXIT_YIELD
-        ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
-        if ctrl is None:
-            _emit_result({"action": "run-facility", "ok": False, "state": "screencap_unavailable", "errors": errors}, args.out)
-            return EXIT_YIELD
-
-        def _cap_win32():
-            job = ctrl.post_screencap().wait()
-            if not job.succeeded or ctrl.cached_image is None:
-                raise RuntimeError("FramePool 截图失败")
-            return ctrl.cached_image
-
-        backend = Win32StrictBackgroundBackend(
-            capture_fn=_cap_win32,
-            elevated=bool(status.get("process_elevated")),
-            ui_cursor_unlocked=False,
-        )
-
-    _, _, _, Resource, Tasker = _load_maafw()
-    res = Resource()
-    res.use_cpu()
-    res.post_bundle(PROJECT_ROOT / "resource").wait()
-    tasker = Tasker()
-    tasker.bind(res, ctrl)
-    from maa.pipeline import JOCR
-
-    def _ocr(frame):
-        fh, fw = frame.shape[:2]
-        detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, fw, fh), expected=[".*"]), frame).wait().get()
-        return _extract_ocr_boxes(detail)
-
-    engine = StateMachineEngine(backend, _ocr)
-
-    if args.facility == "daily":
-        ledger = DailyLedger(args.ledger) if args.ledger else None
-        out = DailyOrchestrator(ledger=ledger).run(engine, dry_run=args.dry_run)
-    elif args.facility == "events":
-        out = EventAutomationFacility().run(engine)
-    elif args.facility == "story":
-        out = StoryQuestFacility().step_once(engine)
-    elif args.facility == "homestead":
-        bp = HomesteadBlueprint.load(args.blueprint) if args.blueprint else starter_island_blueprint()
-        out = HomesteadBuilderFacility(checkpoint_path=args.checkpoint).execute_batch(engine, bp, dry_run=args.dry_run)
-    else:
-        out = {"ok": False, "state": "unknown_facility"}
-
-    payload = {
-        "action": "run-facility",
-        "facility": args.facility,
-        "transport": backend.capabilities.backend,
-        "screencap_method": cap_name,
-        "window": status,
-        "result": out,
-        "ok": bool(out.get("ok")),
-    }
-    blocked = bool(
-        out.get("blocked_capability")
-        or out.get("state") in ("blocked_capability", "navigation_blocked")
-        or out.get("phase") == "blocked_capability"
+    adb_ctx = (
+        _private_adb_server(args.adb_path, getattr(args, "adb_server_port", None))
+        if args.transport == "adb_touch"
+        else _private_adb_server("", None)
     )
-    _emit_result(payload, args.out)
-    if payload["ok"]:
-        return EXIT_OK
-    return EXIT_YIELD if blocked else EXIT_FAIL
+    with adb_ctx:
+        status: dict[str, Any] | None = None
+        if args.transport == "adb_touch":
+            if not getattr(args, "adb_path", "") or (
+                not getattr(args, "adb_serial", "") and getattr(args, "mumu_index", None) is None
+            ):
+                _emit_result(
+                    {
+                        "action": "run-facility",
+                        "ok": False,
+                        "state": "adb_args_required",
+                        "reason": "使用 adb_touch 需要提供 --adb-path 与 --adb-serial（或 --mumu-path + --mumu-index 自动解析）。",
+                    },
+                    args.out,
+                )
+                return EXIT_YIELD
+            ctrl, cap_name, resolved_serial, errors = _connect_adb_controller(
+                args.adb_path,
+                args.adb_serial,
+                mumu_path=args.mumu_path,
+                mumu_index=args.mumu_index,
+                adb_server_port=getattr(args, "adb_server_port", None),
+            )
+            if ctrl is None:
+                _emit_result({"action": "run-facility", "ok": False, "state": "adb_connect_failed", "errors": errors}, args.out)
+                return EXIT_YIELD
+            backend: Any = AdbTouchBackend(controller=ctrl, serial=resolved_serial)
+        else:
+            status = inspect_window_status()
+            if not status["found"] or status["minimized"]:
+                _emit_result({"action": "run-facility", "ok": False, "state": "game_unavailable", "window": status}, args.out)
+                return EXIT_YIELD
+            ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
+            if ctrl is None:
+                _emit_result({"action": "run-facility", "ok": False, "state": "screencap_unavailable", "errors": errors}, args.out)
+                return EXIT_YIELD
+
+            def _cap_win32():
+                job = ctrl.post_screencap().wait()
+                if not job.succeeded or ctrl.cached_image is None:
+                    raise RuntimeError("FramePool 截图失败")
+                return ctrl.cached_image
+
+            backend = Win32StrictBackgroundBackend(
+                capture_fn=_cap_win32,
+                elevated=bool(status.get("process_elevated")),
+                ui_cursor_unlocked=False,
+            )
+
+        _, _, _, Resource, Tasker = _load_maafw()
+        res = Resource()
+        res.use_cpu()
+        res.post_bundle(PROJECT_ROOT / "resource").wait()
+        tasker = Tasker()
+        tasker.bind(res, ctrl)
+        from maa.pipeline import JOCR
+
+        def _ocr(frame):
+            fh, fw = frame.shape[:2]
+            detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, fw, fh), expected=[".*"]), frame).wait().get()
+            return _extract_ocr_boxes(detail)
+
+        engine = StateMachineEngine(backend, _ocr)
+
+        if args.facility == "daily":
+            ledger = DailyLedger(args.ledger) if args.ledger else None
+            out = DailyOrchestrator(ledger=ledger).run(engine, dry_run=args.dry_run)
+        elif args.facility == "events":
+            out = EventAutomationFacility().run(engine)
+        elif args.facility == "story":
+            out = StoryQuestFacility().step_once(engine)
+        elif args.facility == "homestead":
+            bp = HomesteadBlueprint.load(args.blueprint) if args.blueprint else starter_island_blueprint()
+            out = HomesteadBuilderFacility(checkpoint_path=args.checkpoint).execute_batch(engine, bp, dry_run=args.dry_run)
+        else:
+            out = {"ok": False, "state": "unknown_facility"}
+
+        payload = {
+            "action": "run-facility",
+            "facility": args.facility,
+            "transport": backend.capabilities.backend,
+            "screencap_method": cap_name,
+            "window": status,
+            "result": out,
+            "ok": bool(out.get("ok")),
+        }
+        blocked = bool(
+            out.get("blocked_capability")
+            or out.get("state") in ("blocked_capability", "navigation_blocked")
+            or out.get("phase") == "blocked_capability"
+        )
+        _emit_result(payload, args.out)
+        if payload["ok"]:
+            return EXIT_OK
+        return EXIT_YIELD if blocked else EXIT_FAIL
 
 
 def build_parser() -> argparse.ArgumentParser:
