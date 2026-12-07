@@ -24,10 +24,10 @@ from typing import Any, Callable
 
 from no_steal import ForegroundRequiredError, is_strict_no_steal
 
-# Normalized 1280x720 mobile/Android touch control anchors for ADB virtual joystick & camera.
-ADB_JOYSTICK_CENTER = (190, 560)
+# Normalized 1280x720 mobile/Android touch control anchors (calibrated against live MuMu 1280x720 captures).
+ADB_JOYSTICK_CENTER = (262, 520)
 ADB_JOYSTICK_RADIUS = 95
-ADB_CAMERA_ANCHOR = (860, 340)
+ADB_CAMERA_ANCHOR = (640, 340)
 
 
 class CapabilityError(RuntimeError):
@@ -223,24 +223,28 @@ class AdbTouchBackend(InputBackend):
     camera drags, and touch shortcuts) into MaaFramework AdbController touch calls.
     """
 
-    # Calibrated 1280x720 mobile touch anchors for semantic HUD buttons on 《星布谷地》 Android.
+    # Calibrated 1280x720 mobile touch anchors (measured from live Android 《星布谷地》 captures).
     MOBILE_KEY_POINTS: dict[str, tuple[int, int]] = {
-        "phone": (52, 40),
-        "menu": (1222, 40),
-        "events": (940, 42),
-        "gacha": (1012, 42),
-        "star_bay": (1080, 42),
-        "bazaar_guide": (1152, 42),
-        "backpack": (1228, 42),
+        "phone": (64, 48),
+        "phone_close": (78, 70),
+        "menu": (1214, 46),
+        "memo": (88, 134),
+        "events": (892, 46),
+        "gacha": (973, 46),
+        "star_bay": (1056, 46),
+        "footprints": (1140, 46),
+        "bazaar_guide": (1140, 46),
+        "backpack": (1224, 46),
         "interact": (880, 415),
         "skip": (880, 415),
-        "jump": (1170, 560),
-        "tool_ring": (1215, 595),
-        "primary_action": (1095, 610),
-        "sprint": (1185, 665),
-        "camera": (102, 678),
-        "emote": (42, 678),
-        "chat": (162, 678),
+        "jump": (998, 418),
+        "tool_ring": (1162, 366),
+        "primary_action": (1132, 528),
+        "sprint": (960, 588),
+        "emote": (48, 654),
+        "camera": (114, 654),
+        "chat": (182, 654),
+        "map": (308, 560),
     }
 
     def __init__(

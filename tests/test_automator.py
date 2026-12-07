@@ -143,7 +143,7 @@ class CapabilitiesTests(unittest.TestCase):
         ok = adb.move_3d(1.0, 0.0, duration_s=0.01)
         self.assertTrue(ok)
         self.assertEqual(calls[0][0], "down")
-        self.assertEqual(calls[1], ("move", 1, 285, 560))
+        self.assertEqual(calls[1], ("move", 1, 357, 520))
         self.assertEqual(calls[2], ("up", 1))
 
 
@@ -407,6 +407,27 @@ class GameplayFacilitiesTests(unittest.TestCase):
             ],
         )
         self.assertEqual(eula.state, GameState.LOGIN_SCREEN)
+
+        # Android 3D Home HUD with quest referencing "星订单" + top-right HUD icons must NOT misclassify as PHONE_MENU
+        android_hud = clf.classify(
+            None,
+            [
+                OCRBox("166ms", (33, 72, 61, 19)),
+                OCRBox("各种赚钱小妙招", (56, 168, 168, 34)),
+                OCRBox("向格连出售生物（(0/10)", (60, 213, 222, 26)),
+                OCRBox("完成一次星订单(0/1）", (57, 273, 213, 31)),
+                OCRBox("活动中心", (856, 70, 72, 22)),
+                OCRBox("星海唤舟", (937, 70, 72, 22)),
+                OCRBox("络米足迹", (1104, 70, 72, 22)),
+                OCRBox("背包", (1205, 71, 35, 20)),
+                OCRBox("UID: 104895187", (1124, 701, 116, 17)),
+            ],
+        )
+        self.assertEqual(android_hud.state, GameState.MAIN_HUD_HOME)
+        self.assertIsNotNone(android_hud.active_quest)
+        self.assertEqual(android_hud.active_quest.title, "各种赚钱小妙招")
+        self.assertEqual(android_hud.active_quest.current, 0)
+        self.assertEqual(android_hud.active_quest.total, 10)
 
         with tempfile.TemporaryDirectory() as td:
             mgr = Path(td) / "nx_main" / "MuMuManager.exe"

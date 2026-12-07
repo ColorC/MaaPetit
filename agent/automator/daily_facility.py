@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .capabilities import CapabilityError, TransportCapabilities
+from .event_facility import EventAutomationFacility, find_safe_claim_button
 from .state_machine import StateMachineEngine
 from .states import GameState
 
@@ -190,16 +191,79 @@ class DailyOrchestrator:
                 results.append({"task_id": spec.task_id, "status": "planned", "target_state": spec.target_state.value})
                 continue
             try:
+                if spec.task_id == "claim_events":
+                    ev = EventAutomationFacility().run(engine, max_scrolls=2, max_claims_per_tab=4)
+                    if ev.get("ok") and self.ledger:
+                        self.ledger.mark(spec.task_id, status="done", summary=f"claimed {ev.get('total_claims', 0)}", day_key=day)
+                    results.append({"task_id": spec.task_id, "status": "done" if ev.get("ok") else "navigation_failed", "detail": ev})
+                    continue
+
                 nav = engine.navigate_to(spec.target_state, max_steps=6)
-                status = "reached_target" if nav.ok else "navigation_failed"
-                if self.ledger and nav.ok:
-                    self.ledger.mark(spec.task_id, status="done", summary=f"reached {spec.target_state.value}", day_key=day)
-                results.append({"task_id": spec.task_id, "status": status, "nav": nav.to_dict()})
+                if not nav.ok:
+                    results.append({"task_id": spec.task_id, "status": "navigation_failed", "nav": nav.to_dict()})
+                    continue
+
+                claims = self._execute_in_screen_safe_claims(engine, spec.task_id)
+                if self.ledger:
+                    self.ledger.mark(
+                        spec.task_id,
+                        status="done",
+                        summary=f"reached {spec.target_state.value}; claims={claims}",
+                        day_key=day,
+                    )
+                results.append(
+                    {
+                        "task_id": spec.task_id,
+                        "status": "reached_target",
+                        "claims": claims,
+                        "nav": nav.to_dict(),
+                    }
+                )
             except CapabilityError as err:
                 results.append({"task_id": spec.task_id, "status": "blocked_capability", "error": str(err)})
         return {
-            "ok": all(r["status"] in ("reached_target", "planned", "skipped_already_done") for r in results),
+            "ok": all(r["status"] in ("reached_target", "done", "planned", "skipped_already_done") for r in results),
             "day_key": day,
             "backend": engine.backend.capabilities.backend,
             "results": results,
         }
+
+    def _execute_in_screen_safe_claims(self, engine: StateMachineEngine, task_id: str) -> int:
+        """Execute strictly zero-spend claim taps once inside the target screen."""
+        claims = 0
+        if task_id == "claim_mail":
+            # Sweep both 日常飞件 and 系统飞件 tabs; NEVER click 删除已读
+            for tab_pt in ((132, 92), (372, 92)):
+                engine.backend.click(*tab_pt, post_delay=0.6)
+                _, boxes, obs = engine.observe()
+                if obs.state == GameState.REWARD_POPUP:
+                    engine.backend.click(640, 675, post_delay=0.5)
+                    _, boxes, _ = engine.observe()
+                btn = find_safe_claim_button(boxes, roi=(0, 560, 640, 160))
+                if btn is not None:
+                    engine.backend.click(*btn.center, post_delay=0.8)
+                    claims += 1
+                    _, _, after = engine.observe()
+                    if after.state == GameState.REWARD_POPUP:
+                        engine.backend.click(640, 675, post_delay=0.5)
+            engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
+            return claims
+
+        if task_id in ("claim_footprints", "claim_encyclopedia", "daily_shop", "star_express"):
+            for _ in range(4):
+                _, boxes, obs = engine.observe()
+                if obs.state == GameState.REWARD_POPUP:
+                    engine.backend.click(640, 675, post_delay=0.5)
+                    continue
+                roi = (0, 100, 1280, 620)
+                btn = find_safe_claim_button(boxes, roi=roi)
+                if btn is None:
+                    break
+                if task_id == "daily_shop" and "免费" not in btn.text and "0元" not in btn.text:
+                    break
+                engine.backend.click(*btn.center, post_delay=0.7)
+                claims += 1
+            engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
+            return claims
+
+        return claims

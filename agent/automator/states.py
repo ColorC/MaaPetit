@@ -159,15 +159,15 @@ class WorldObservation:
 # Calibrated 1280x720 ROIs (verified against live IGO1ZHW captures)
 QUEST_TRACKER_ROI = (10, 145, 360, 155)
 INTERACT_PROMPT_ROI = (820, 340, 310, 160)
-DIALOGUE_BUBBLE_ROI = (320, 480, 660, 220)
-DIALOGUE_SPEAKER_ROI = (330, 470, 220, 65)
+DIALOGUE_BUBBLE_ROI = (340, 490, 560, 200)
+DIALOGUE_SPEAKER_ROI = (340, 470, 220, 65)
 DIALOGUE_CHOICE_ROI = (800, 80, 460, 420)
 TOP_LEFT_HUD_ROI = (0, 0, 200, 110)
 TOP_RIGHT_HUD_ROI = (800, 0, 480, 115)
 BOTTOM_LEFT_HUD_ROI = (0, 620, 260, 100)
 CENTER_TOAST_ROI = (420, 130, 440, 120)
 
-_PROGRESS_RE = re.compile(r"[（(]\s*(\d+)\s*/\s*(\d+)\s*[）)]")
+_PROGRESS_RE = re.compile(r"[（(]+\s*(\d+)\s*/\s*(\d+)\s*[）)]*")
 _PING_RE = re.compile(r"(\d{1,4})\s*ms", re.IGNORECASE)
 _UID_RE = re.compile(r"(?:UID[:：\s]*)?(\d{8,11})")
 
@@ -181,7 +181,7 @@ REWARD_KEYWORDS = (
     "获得物品",
     "恭喜获得",
 )
-PHONE_APP_LABELS = ("奇物商城", "星海唤舟", "络米足迹", "万象收藏", "星订单", "小街角", "星球建设", "米友家装", "穿搭盒子")
+PHONE_APP_LABELS = ("奇物商城", "星海唤舟", "星海喚舟", "络米足迹", "万象收藏", "星订单", "小街角", "小栖地", "星球建设", "米友家装", "穿搭", "友呼", "问田", "备忘录")
 HOMESTEAD_BUILD_KEYWORDS = ("星球建设", "家园布置", "自由摆放", "回收家具", "批量回收", "网格吸附", "区域负荷", "旋转家具", "高度调节")
 HOMESTEAD_TERRAIN_KEYWORDS = ("地形改造", "铺设道路", "挖掘河道", "建造桥梁", "抬升地形", "平整地面", "水体编辑")
 HOMESTEAD_CATALOG_KEYWORDS = ("米友家装", "家具仓库", "我的家具", "装饰方案", "家园蓝图", "一键布置")
@@ -357,8 +357,8 @@ class ScreenClassifier:
                 matched_signals=signals,
             )
 
-        # 3. Startup splash / health notice & Login / EULA / title screen
-        if any(kw in all_text for kw in ("抵制不良游戏", "适度游戏益脑", "防沉迷自律公约")):
+        # 3. Startup splash / health notice / epilepsy warning & Login / EULA / title screen
+        if any(kw in all_text for kw in ("抵制不良游戏", "适度游戏益脑", "防沉迷自律公约", "警告：游戏前详阅", "癫痫", "数据加载中")):
             return WorldObservation(
                 state=GameState.LOADING,
                 confidence=0.95,
@@ -389,8 +389,13 @@ class ScreenClassifier:
                 matched_signals=["login_kw"],
             )
 
-        # 3.5 Phone overlay (must precede single-app labels since Phone shows multiple app names at once)
-        phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in all_text]
+        # 3.5 Phone overlay (must precede single-app labels since Phone shows multiple app names inside the phone frame)
+        has_coords = any(b.box != (0, 0, 0, 0) for b in boxes)
+        if has_coords:
+            phone_roi_text = " | ".join(b.text for b in boxes if b.in_roi((100, 100, 520, 560)))
+            phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in phone_roi_text]
+        else:
+            phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in all_text]
         if len(phone_hits) >= 3 and not cursor_locked:
             return WorldObservation(
                 state=GameState.PHONE_MENU,
@@ -516,7 +521,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["crop_market_kw"],
             )
-        if any(kw in all_text for kw in ("本星订单", "宇宙订单", "立即配送", "开始配送")):
+        if any(kw in all_text for kw in ("本星订单", "宇宙订单", "立即配送", "开始配送", "剩余可接订单", "配送能力", "速递费")):
             return WorldObservation(
                 state=GameState.STAR_EXPRESS,
                 confidence=0.93,
@@ -585,8 +590,16 @@ class ScreenClassifier:
 
         # 7. NPC / Story Dialogue bubble (visual warm-cream bubble OR dialogue box layout without HUD)
         bubble_visual = _has_warm_cream_dialogue_bubble(frame)
-        has_hud_anchors = any(kw in all_text for kw in ("背包", "星湾", "街市导览", "Alt 显示鼠标", "Tab"))
-        if bubble_visual or (not has_hud_anchors and len(boxes) >= 2 and any(b.in_roi(DIALOGUE_BUBBLE_ROI) for b in boxes if b.box != (0, 0, 0, 0))):
+        tracked_quest_preview = _extract_quest_hud(boxes)
+        has_hud_anchors = (
+            tracked_quest_preview is not None
+            or any(kw in all_text for kw in ("背包", "星湾", "街市导览", "Alt 显示鼠标", "Tab", "络米足迹", "星海唤舟", "星海喚舟"))
+        )
+        dialogue_roi_boxes = [
+            b for b in boxes
+            if b.box != (0, 0, 0, 0) and b.in_roi(DIALOGUE_BUBBLE_ROI) and len(b.text.strip()) >= 2
+        ]
+        if bubble_visual or (not has_hud_anchors and len(dialogue_roi_boxes) >= 1 and len(boxes) >= 2):
             has_boxes = any(b.box != (0, 0, 0, 0) for b in boxes)
             speaker = ""
             body_parts: list[str] = []
@@ -626,9 +639,11 @@ class ScreenClassifier:
         # 8. Main 3D Overworld HUD (Bazaar vs Home vs StarSea)
         hud_score = sum(
             1
-            for kw in ("Esc", "背包", "Tab", "Enter", "Alt 显示鼠标", "星湾", "活动中心", "街市导览", "回自己家", "星海唤舟")
+            for kw in ("Esc", "背包", "Tab", "Enter", "Alt 显示鼠标", "星湾", "活动中心", "街市导览", "回自己家", "星海唤舟", "星海喚舟", "络米足迹")
             if kw in all_text
         )
+        if tracked_quest_preview is not None:
+            hud_score += 2
         if hud_score >= 2 or cursor_locked:
             in_bazaar = ("街市导览" in all_text) or ("离开" in all_text and "F5" in all_text)
             in_starsea = "返回星球" in all_text or "星海航行" in all_text
