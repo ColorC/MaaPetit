@@ -193,6 +193,16 @@ class TestNoStealControllerAndSession(unittest.TestCase):
             adapter.user32.keybd_event.assert_not_called()
             adapter.user32.PostMessageW.assert_called()
 
+    def test_require_game_frame_tolerates_1px_dpi_rounding_on_16x9(self) -> None:
+        import numpy as np
+        from game_view import DisplayProfile, require_game_frame
+
+        frame = np.full((720, 1279, 3), 80, dtype=np.uint8)
+        vp = require_game_frame(frame, DisplayProfile.WINDOWED)
+        self.assertEqual(vp.frame_size, (1279, 720))
+        norm = vp.normalize(frame)
+        self.assertEqual(norm.shape, (720, 1280, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

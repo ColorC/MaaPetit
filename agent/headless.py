@@ -195,7 +195,9 @@ def _load_maafw():
 
 def _connect_background_controller(hwnd: int, *, read_only: bool = False):
     Win32Controller, InputEnum, CapEnum, _, _ = _load_maafw()
-    input_method = InputEnum.Null if read_only else InputEnum.PostMessage
+    # Use PostMessage (never Seize / WithCursorPos); read-only probes never post any input.
+    _ = read_only
+    input_method = InputEnum.PostMessage
     candidates = (
         ("FramePool", CapEnum.FramePool),
         ("PrintWindow", CapEnum.PrintWindow),

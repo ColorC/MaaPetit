@@ -78,6 +78,9 @@ def require_game_frame(
     size = (width, height)
     if size == REFERENCE_SIZE:
         return REFERENCE_VIEWPORT
+    # Tolerate small DPI rounding on 16:9 windowed captures (e.g. 1536x865 -> 1279x720).
+    if profile == DisplayProfile.WINDOWED and height == REFERENCE_SIZE[1] and abs(width - REFERENCE_SIZE[0]) <= 4:
+        return GameViewport(size, 0, height)
     is_fullscreen_ratio = width * 10 == height * 16
     if profile == DisplayProfile.FULLSCREEN and is_fullscreen_ratio:
         inner_height = round(width * 9 / 16)

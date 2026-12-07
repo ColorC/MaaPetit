@@ -184,7 +184,7 @@ class Runtime:
 
     def _input_viewport(self) -> GameViewport:
         if self.display_profile == DisplayProfile.WINDOWED:
-            return REFERENCE_VIEWPORT
+            return self.frame_viewport or REFERENCE_VIEWPORT
         session = active_session()
         if self.frame_viewport is None or (session is not None and self._viewport_generation != session.generation):
             self.capture()
