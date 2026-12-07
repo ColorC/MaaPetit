@@ -647,6 +647,21 @@ class GameplayFacilitiesTests(unittest.TestCase):
         s_farm = clf.classify(None, [OCRBox("种植能力"), OCRBox("种植课题"), OCRBox("星球已种植耕地：17/35")])
         self.assertEqual(s_farm.state, GameState.WENTIAN_FARMING)
 
+        # 7. Live NPC dialogue choice pills drawn over ghosted Merchant Sell must classify as DIALOGUE_CHOICE
+        dlg_over_sell = clf.classify(
+            None,
+            [
+                OCRBox("格连商店", (73, 0, 95, 18)),
+                OCRBox("选择出售物品", (601, 644, 140, 28)),
+                OCRBox("关于友邻服饰。", (920, 97, 145, 28)),
+                OCRBox("高价收购家具?", (920, 165, 146, 26)),
+                OCRBox("我想买点什么。", (920, 230, 148, 28)),
+                OCRBox("我要卖东西。", (918, 292, 128, 30)),
+            ],
+        )
+        self.assertEqual(dlg_over_sell.state, GameState.DIALOGUE_CHOICE)
+        self.assertIn("高价收购家具?", dlg_over_sell.dialogue_choices)
+
 
 if __name__ == "__main__":
     unittest.main()

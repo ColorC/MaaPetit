@@ -484,6 +484,21 @@ class ScreenClassifier:
             or (ping_ms is not None and not phone_clock_present)
         )
 
+        # Live right-side NPC dialogue choice pills (may render ON TOP of ghosted Shop/Backpack!)
+        live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
+        if len(live_choice_pills) >= 2 and not cursor_locked:
+            return WorldObservation(
+                state=GameState.DIALOGUE_CHOICE,
+                confidence=0.95,
+                location="ui",
+                cursor_locked=False,
+                dialogue_choices=[p.text.strip() for p in live_choice_pills],
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["live_dialogue_choice_pills"],
+            )
+
         # Merchant Sell / Buy panel (格连商店 / 买东西 / 选择出售物品 — must precede generic Backpack!)
         if not (has_coords and top_right_hud_hits >= 2) and (
             any(kw in all_text for kw in ("选择出售物品", "确认出售", "全部出售"))

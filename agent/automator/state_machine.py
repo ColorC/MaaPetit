@@ -72,7 +72,8 @@ def build_default_state_graph() -> StateGraph:
     for dst in hud_states:
         edges.append(TransitionEdge(GameState.EXIT_CONFIRM, dst, "click_text:取消", "click_ui", 1, "取消退出确认"))
         edges.append(TransitionEdge(GameState.REWARD_POPUP, dst, "click:640,675", "click_ui", 1, "点空白处关闭奖励弹窗"))
-        edges.append(TransitionEdge(GameState.DIALOGUE_TEXT, dst, "press:skip", "press_key", 2, "推进对话返回主界面"))
+        edges.append(TransitionEdge(GameState.DIALOGUE_TEXT, dst, "click:640,600", "click_ui", 2, "点击推进对话返回主界面"))
+        edges.append(TransitionEdge(GameState.DIALOGUE_CHOICE, dst, "exit_dialogue_choice", "click_ui", 2, "滚动并选择退出对话选项"))
 
     # Overworld HUD -> Phone / Direct shortcuts
     for hud in hud_states:
@@ -224,6 +225,39 @@ class StateMachineEngine:
         if act.startswith("click:"):
             xs, ys = act.split(":", 1)[1].split(",", 1)
             return self.backend.click(int(xs), int(ys), post_delay=settle), f"click({xs},{ys})"
+        if act == "exit_dialogue_choice":
+            exit_kws = ("再见", "先不了", "没什么事", "没事了", "下次再说", "离开", "取消")
+            hit = next(
+                (b for kw in exit_kws for b in boxes if kw in b.text and (b.box == (0, 0, 0, 0) or b.x >= 760)),
+                None,
+            )
+            if hit is not None:
+                ok = self.backend.click(*hit.center, post_delay=settle)
+                self.backend.click(640, 600, post_delay=0.7)
+                return ok, f"exit_dialogue_choice({hit.text.strip()})"
+            # Scroll right-hand choice list upward to reveal the bottom exit pill ("再见"/"没事了")
+            if self.backend.capabilities.can_drag_ui:
+                self.backend.drag(1010, 390, 1010, 175, duration_ms=260, post_delay=0.6)
+                _, after_boxes, _ = self.observe()
+                hit2 = next(
+                    (b for kw in exit_kws for b in after_boxes if kw in b.text and (b.box == (0, 0, 0, 0) or b.x >= 760)),
+                    None,
+                )
+                if hit2 is not None:
+                    ok = self.backend.click(*hit2.center, post_delay=settle)
+                    self.backend.click(640, 600, post_delay=0.7)
+                    return ok, f"exit_dialogue_choice_after_scroll({hit2.text.strip()})"
+                # Fallback: click bottom-most choice pill in right-hand column
+                right_pills = sorted(
+                    [b for b in after_boxes if b.box != (0, 0, 0, 0) and b.in_roi((820, 90, 440, 380)) and len(b.text.strip()) >= 2],
+                    key=lambda item: item.y,
+                )
+                if right_pills:
+                    last = right_pills[-1]
+                    ok = self.backend.click(*last.center, post_delay=settle)
+                    self.backend.click(640, 600, post_delay=0.7)
+                    return ok, f"exit_dialogue_bottom({last.text.strip()})"
+            return self.backend.click(640, 600, post_delay=settle), "exit_dialogue_tap_fallback"
         if act.startswith("click_text:"):
             aliases = [t.strip() for t in act.split(":", 1)[1].split("|") if t.strip()]
             hit = next((b for t in aliases for b in boxes if t in b.text), None)
