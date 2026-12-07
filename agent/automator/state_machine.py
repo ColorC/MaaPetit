@@ -1,0 +1,340 @@
+"""Capability-aware BFS state graph & audited execution engine for 《星布谷地》."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import asdict, dataclass, field
+import datetime as dt
+import json
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from .capabilities import CapabilityError, InputBackend, TransportCapabilities
+from .states import GameState, OCRBox, ScreenClassifier, WorldObservation
+
+
+@dataclass(frozen=True)
+class TransitionEdge:
+    src: GameState
+    dst: GameState
+    action: str  # semantic action name, e.g. "press:phone", "click_text:活动中心"
+    required_capability: str  # "press_key" | "click_ui" | "move_3d" | "none"
+    cost: int = 1
+    description: str = ""
+
+
+class StateGraph:
+    """Directed gameplay UI/world transition graph with capability-filtered BFS routing."""
+
+    def __init__(self, edges: Sequence[TransitionEdge] = ()) -> None:
+        self._adj: dict[GameState, list[TransitionEdge]] = {}
+        for edge in edges:
+            self.add_edge(edge)
+
+    def add_edge(self, edge: TransitionEdge) -> None:
+        self._adj.setdefault(edge.src, []).append(edge)
+
+    def outgoing(self, state: GameState) -> list[TransitionEdge]:
+        return list(self._adj.get(state, ()))
+
+    def find_path(
+        self,
+        start: GameState,
+        goal: GameState | set[GameState],
+        *,
+        capabilities: TransportCapabilities | None = None,
+    ) -> list[TransitionEdge] | None:
+        targets = {goal} if isinstance(goal, GameState) else set(goal)
+        if start in targets:
+            return []
+        queue: deque[tuple[GameState, list[TransitionEdge]]] = deque([(start, [])])
+        visited: set[GameState] = {start}
+        while queue:
+            cur, path = queue.popleft()
+            for edge in self._adj.get(cur, ()):
+                if capabilities is not None and not capabilities.supports(edge.required_capability):
+                    continue
+                if edge.dst in visited:
+                    continue
+                next_path = [*path, edge]
+                if edge.dst in targets:
+                    return next_path
+                visited.add(edge.dst)
+                queue.append((edge.dst, next_path))
+        return None
+
+
+def build_default_state_graph() -> StateGraph:
+    """Canonical UI + overworld + homestead navigation graph for 《星布谷地》."""
+    edges: list[TransitionEdge] = []
+    hud_states = (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA)
+
+    # Modal recovery edges
+    for dst in hud_states:
+        edges.append(TransitionEdge(GameState.EXIT_CONFIRM, dst, "click_text:取消", "click_ui", 1, "取消退出确认"))
+        edges.append(TransitionEdge(GameState.REWARD_POPUP, dst, "click:640,675", "click_ui", 1, "点空白处关闭奖励弹窗"))
+        edges.append(TransitionEdge(GameState.DIALOGUE_TEXT, dst, "press:skip", "press_key", 2, "推进对话返回主界面"))
+
+    # Overworld HUD -> Phone / Direct shortcuts
+    for hud in hud_states:
+        edges.extend([
+            TransitionEdge(hud, GameState.PHONE_MENU, "press:phone", "press_key", 1, "Esc 打开手机"),
+            TransitionEdge(hud, GameState.ACTIVITY_CENTER, "press:events", "press_key", 1, "F2 打开活动中心"),
+            TransitionEdge(hud, GameState.BACKPACK, "press:backpack", "press_key", 1, "E 打开背包"),
+            TransitionEdge(hud, GameState.MAP_OVERLAY, "press:map", "press_key", 1, "M 打开地图"),
+            TransitionEdge(hud, GameState.MEMO_QUEST_LOG, "press:memo", "press_key", 1, "J 打开备忘录/任务日志"),
+            TransitionEdge(hud, GameState.FOOTPRINTS_BOOK, "press:footprints", "press_key", 1, "L 打开络米足迹"),
+            TransitionEdge(hud, GameState.TOOL_WHEEL, "press:tool_ring", "press_key", 1, "Tab 打开工具环"),
+        ])
+
+    # Bazaar HUD -> Bazaar Guide
+    edges.append(TransitionEdge(GameState.MAIN_HUD_BAZAAR, GameState.BAZAAR_GUIDE, "press:bazaar_guide", "press_key", 1, "F5 打开街市导览"))
+    edges.append(TransitionEdge(GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_HOME, "click_text:离开", "click_ui", 2, "离开星空街市回家园"))
+
+    # Phone Menu -> All Phone Apps
+    phone_app_routes = (
+        (GameState.MAIL_BOX, "click:368,615", "打开飞件箱"),
+        (GameState.ACTIVITY_CENTER, "click_text:活动中心", "打开活动中心"),
+        (GameState.FOOTPRINTS_BOOK, "click_text:络米足迹", "打开络米足迹"),
+        (GameState.ENCYCLOPEDIA, "click_text:万象收藏", "打开万象收藏"),
+        (GameState.SHOP_CURIO, "click_text:奇物商城", "打开奇物商城"),
+        (GameState.STAR_EXPRESS, "click_text:星订单", "打开星订单"),
+        (GameState.MAP_OVERLAY, "click_text:地图", "打开地图"),
+        (GameState.MEMO_QUEST_LOG, "click_text:备忘录", "打开备忘录"),
+        (GameState.HOMESTEAD_BUILD_MODE, "click_text:星球建设", "进入星球建设/家园布置"),
+        (GameState.HOMESTEAD_CATALOG, "click_text:米友家装", "打开米友家装/家具目录"),
+        (GameState.CRAFTING_STATION, "click_text:创想卡集", "打开创想卡集"),
+    )
+    for dst, act, desc in phone_app_routes:
+        edges.append(TransitionEdge(GameState.PHONE_MENU, dst, act, "click_ui", 1, desc))
+
+    # Homestead sub-modes (Home planet)
+    edges.extend([
+        TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.HOMESTEAD_TERRAIN_MODE, "click_text:地形改造", "click_ui", 1, "切换地形改造"),
+        TransitionEdge(GameState.HOMESTEAD_TERRAIN_MODE, GameState.HOMESTEAD_BUILD_MODE, "click_text:家园布置", "click_ui", 1, "返回家具布置"),
+        TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.HOMESTEAD_CATALOG, "click_text:家具仓库", "click_ui", 1, "打开家具仓库"),
+        TransitionEdge(GameState.HOMESTEAD_CATALOG, GameState.HOMESTEAD_BUILD_MODE, "click:1222,40", "click_ui", 1, "返回家具布置"),
+        TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.MAIN_HUD_HOME, "click:1222,40", "click_ui", 1, "退出星球建设回主界面"),
+        TransitionEdge(GameState.HOMESTEAD_TERRAIN_MODE, GameState.MAIN_HUD_HOME, "click:1222,40", "click_ui", 1, "退出地形改造回主界面"),
+    ])
+
+    # Map teleports between major worlds
+    edges.extend([
+        TransitionEdge(GameState.MAP_OVERLAY, GameState.MAIN_HUD_HOME, "click_text:回自己家", "click_ui", 2, "地图传送回自己家"),
+        TransitionEdge(GameState.MAP_OVERLAY, GameState.MAIN_HUD_BAZAAR, "click_text:星空街市", "click_ui", 2, "地图传送至星空街市"),
+        TransitionEdge(GameState.MAP_OVERLAY, GameState.CROP_MARKET, "click_text:格连商店", "click_ui", 2, "传送前往格连菜市"),
+    ])
+
+    # Close overlays back to Phone / Home HUD
+    closeable_pages = (
+        GameState.MAIL_BOX,
+        GameState.ACTIVITY_CENTER,
+        GameState.FOOTPRINTS_BOOK,
+        GameState.ENCYCLOPEDIA,
+        GameState.MAP_OVERLAY,
+        GameState.BACKPACK,
+        GameState.MEMO_QUEST_LOG,
+        GameState.SHOP_CURIO,
+        GameState.CROP_MARKET,
+        GameState.STAR_EXPRESS,
+        GameState.SCARECROW_FARM,
+        GameState.BAZAAR_GUIDE,
+        GameState.CRAFTING_STATION,
+        GameState.COOKING_STATION,
+    )
+    for page in closeable_pages:
+        edges.append(TransitionEdge(page, GameState.PHONE_MENU, "click:1222,40", "click_ui", 1, "点击右上角关闭返回"))
+        edges.append(TransitionEdge(page, GameState.MAIN_HUD_HOME, "press:menu", "press_key", 1, "Esc 关闭界面"))
+    edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "click:58,128", "click_ui", 1, "点击手机关闭按钮"))
+    edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "press:menu", "press_key", 1, "Esc 关闭手机"))
+
+    return StateGraph(edges)
+
+
+@dataclass
+class StepEvidence:
+    step: int
+    at: str
+    state_before: str
+    action: str
+    state_after: str
+    ok: bool
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StateMachineResult:
+    ok: bool
+    goal: str
+    final_state: str
+    reason: str
+    steps: list[StepEvidence] = field(default_factory=list)
+    blocked_capability: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "goal": self.goal,
+            "final_state": self.final_state,
+            "reason": self.reason,
+            "blocked_capability": self.blocked_capability,
+            "step_count": len(self.steps),
+            "steps": [s.to_dict() for s in self.steps],
+        }
+
+
+class StateMachineEngine:
+    """Bounded, audited state-machine router & action runner."""
+
+    def __init__(
+        self,
+        backend: InputBackend,
+        ocr_fn: Callable[[Any], list[OCRBox]],
+        *,
+        classifier: ScreenClassifier | None = None,
+        graph: StateGraph | None = None,
+        max_stuck_repeats: int = 3,
+    ) -> None:
+        self.backend = backend
+        self.ocr_fn = ocr_fn
+        self.classifier = classifier or ScreenClassifier()
+        self.graph = graph or build_default_state_graph()
+        self.max_stuck_repeats = max(2, int(max_stuck_repeats))
+
+    def observe(self) -> tuple[Any, list[OCRBox], WorldObservation]:
+        frame = self.backend.capture()
+        boxes = self.ocr_fn(frame)
+        obs = self.classifier.classify(frame, boxes)
+        return frame, boxes, obs
+
+    def _execute_edge(self, edge: TransitionEdge, boxes: Sequence[OCRBox]) -> tuple[bool, str]:
+        self.backend.require(edge.required_capability, edge.description)
+        act = edge.action
+        if act.startswith("press:"):
+            key = act.split(":", 1)[1]
+            return self.backend.press_key(key), f"press({key})"
+        if act.startswith("click:"):
+            xs, ys = act.split(":", 1)[1].split(",", 1)
+            return self.backend.click(int(xs), int(ys)), f"click({xs},{ys})"
+        if act.startswith("click_text:"):
+            target = act.split(":", 1)[1]
+            hit = next((b for b in boxes if target in b.text), None)
+            if hit is None:
+                return False, f"ocr_not_found({target})"
+            cx, cy = hit.center
+            return self.backend.click(cx, cy), f"click_text({target}@{cx},{cy})"
+        return False, f"unknown_action({act})"
+
+    def navigate_to(
+        self,
+        goal: GameState | set[GameState],
+        *,
+        max_steps: int = 12,
+        trace_path: Path | None = None,
+    ) -> StateMachineResult:
+        targets = {goal} if isinstance(goal, GameState) else set(goal)
+        goal_label = "|".join(sorted(g.value for g in targets))
+        steps: list[StepEvidence] = []
+        same_state_streak = 0
+        prev_state: GameState | None = None
+
+        for step_idx in range(1, max(1, int(max_steps)) + 1):
+            _, boxes, obs = self.observe()
+            if obs.state in targets:
+                res = StateMachineResult(True, goal_label, obs.state.value, "reached_goal", steps)
+                self._save_trace(res, trace_path)
+                return res
+
+            if obs.state == prev_state:
+                same_state_streak += 1
+                if same_state_streak >= self.max_stuck_repeats:
+                    res = StateMachineResult(
+                        False,
+                        goal_label,
+                        obs.state.value,
+                        f"stuck_in_state:{obs.state.value}",
+                        steps,
+                    )
+                    self._save_trace(res, trace_path)
+                    return res
+            else:
+                same_state_streak = 0
+                prev_state = obs.state
+
+            # Compute route respecting active backend capabilities
+            path = self.graph.find_path(obs.state, targets, capabilities=self.backend.capabilities)
+            if path is None:
+                # Check whether a route exists theoretically if backend had full capabilities
+                theoretical = self.graph.find_path(obs.state, targets, capabilities=None)
+                if theoretical:
+                    needed = theoretical[0].required_capability
+                    res = StateMachineResult(
+                        False,
+                        goal_label,
+                        obs.state.value,
+                        f"backend_lacks_capability:{needed} (next_edge={theoretical[0].action})",
+                        steps,
+                        blocked_capability=needed,
+                    )
+                else:
+                    res = StateMachineResult(
+                        False,
+                        goal_label,
+                        obs.state.value,
+                        f"no_route_from:{obs.state.value}",
+                        steps,
+                    )
+                self._save_trace(res, trace_path)
+                return res
+
+            edge = path[0]
+            try:
+                ok, detail = self._execute_edge(edge, boxes)
+            except CapabilityError as err:
+                res = StateMachineResult(
+                    False,
+                    goal_label,
+                    obs.state.value,
+                    str(err),
+                    steps,
+                    blocked_capability=err.capability,
+                )
+                self._save_trace(res, trace_path)
+                return res
+
+            _, _, after_obs = self.observe()
+            steps.append(
+                StepEvidence(
+                    step=step_idx,
+                    at=dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    state_before=obs.state.value,
+                    action=f"{edge.action} [{detail}]",
+                    state_after=after_obs.state.value,
+                    ok=ok,
+                    detail=edge.description,
+                )
+            )
+            if after_obs.state in targets:
+                res = StateMachineResult(True, goal_label, after_obs.state.value, "reached_goal", steps)
+                self._save_trace(res, trace_path)
+                return res
+
+        _, _, final_obs = self.observe()
+        res = StateMachineResult(
+            final_obs.state in targets,
+            goal_label,
+            final_obs.state.value,
+            "reached_goal" if final_obs.state in targets else "max_steps_exceeded",
+            steps,
+        )
+        self._save_trace(res, trace_path)
+        return res
+
+    @staticmethod
+    def _save_trace(result: StateMachineResult, trace_path: Path | None) -> None:
+        if trace_path is None:
+            return
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_path.write_text(json.dumps(result.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")

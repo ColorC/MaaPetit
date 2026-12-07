@@ -1,0 +1,389 @@
+"""Unit tests for agent.automator (state machine, daily/event/story/homestead facilities)."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+AGENT = ROOT / "agent"
+for p in (str(ROOT), str(AGENT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from automator.capabilities import (
+    AdbTouchBackend,
+    CapabilityError,
+    IdleGuardedForegroundBackend,
+    InputBackend,
+    TransportCapabilities,
+    Win32StrictBackgroundBackend,
+    describe_transport,
+)
+from automator.daily_facility import DailyLedger, DailyOrchestrator, server_day_key
+from automator.event_facility import EventAutomationFacility, EventTabClassifier, find_safe_claim_button
+from automator.homestead import (
+    HomesteadBlueprint,
+    HomesteadBuilderFacility,
+    HomesteadPlanner,
+    PlacementSpec,
+    TerrainOp,
+    ZoneSpec,
+    starter_island_blueprint,
+)
+from automator.state_machine import StateMachineEngine, build_default_state_graph
+from automator.states import GameState, OCRBox, QuestHudInfo, ScreenClassifier
+from automator.story_facility import DialogueFacility, QuestParser, QuestVerb, StoryQuestFacility
+from no_steal import ForegroundRequiredError
+
+
+class FakeFullBackend(InputBackend):
+    """Simulated zero-steal full-capability backend driven by a scripted state callback."""
+
+    def __init__(self, on_action):
+        self.on_action = on_action
+        self.events: list[tuple] = []
+        self.capabilities = TransportCapabilities(
+            backend="fake_adb_touch",
+            zero_mouse_steal=True,
+            zero_focus_steal=True,
+            can_screencap=True,
+            can_click_ui=True,
+            can_mouse_primary=True,
+            can_press_key=True,
+            can_move_3d=True,
+            can_steer_camera=True,
+            can_drag_ui=True,
+            requires_elevation=False,
+        )
+
+    def capture(self):
+        return np.full((720, 1280, 3), 120, dtype=np.uint8)
+
+    def click(self, x: int, y: int, *, hold_ms: int = 60, post_delay: float = 0.0) -> bool:
+        self.events.append(("click", x, y))
+        self.on_action("click", (x, y))
+        return True
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 260, post_delay: float = 0.0) -> bool:
+        self.events.append(("drag", x1, y1, x2, y2))
+        self.on_action("drag", (x1, y1, x2, y2))
+        return True
+
+    def press_key(self, key_name: str, *, hold_ms: int = 70, post_delay: float = 0.0) -> bool:
+        self.events.append(("press", key_name))
+        self.on_action("press", key_name)
+        return True
+
+    def move_3d(self, dx: float, dy: float, *, duration_s: float = 0.5, sprint: bool = False) -> bool:
+        self.events.append(("move_3d", dx, dy, sprint))
+        self.on_action("move_3d", (dx, dy))
+        return True
+
+    def steer_camera(self, yaw_px: int, pitch_px: int = 0) -> bool:
+        self.events.append(("steer", yaw_px, pitch_px))
+        self.on_action("steer", (yaw_px, pitch_px))
+        return True
+
+
+class CapabilitiesTests(unittest.TestCase):
+    def test_win32_strict_bg_capabilities_and_refusals(self):
+        bg = Win32StrictBackgroundBackend(elevated=True, ui_cursor_unlocked=False)
+        self.assertTrue(bg.capabilities.zero_mouse_steal)
+        self.assertTrue(bg.capabilities.zero_focus_steal)
+        self.assertTrue(bg.capabilities.can_screencap)
+        self.assertTrue(bg.capabilities.can_mouse_primary)
+        self.assertFalse(bg.capabilities.can_press_key)
+        self.assertFalse(bg.capabilities.can_move_3d)
+        with self.assertRaises(CapabilityError):
+            bg.press_key("phone")
+        with self.assertRaises(CapabilityError):
+            bg.move_3d(0.0, 1.0)
+
+    def test_adb_touch_capabilities_full_zero_steal(self):
+        caps = describe_transport("adb_touch")
+        self.assertTrue(caps.zero_mouse_steal)
+        self.assertTrue(caps.zero_focus_steal)
+        self.assertFalse(caps.requires_elevation)
+        for req in ("screencap", "click_ui", "mouse_primary", "press_key", "move_3d", "steer_camera", "drag_ui"):
+            self.assertTrue(caps.supports(req), req)
+
+    def test_idle_foreground_refused_under_strict_no_steal(self):
+        with self.assertRaises(ForegroundRequiredError):
+            IdleGuardedForegroundBackend(armed=True)
+
+    def test_adb_joystick_move_3d(self):
+        calls = []
+
+        class _Job:
+            succeeded = True
+
+            def wait(self):
+                return self
+
+        class _Ctrl:
+            def post_touch_down(self, idx, x, y, p):
+                calls.append(("down", idx, x, y))
+                return _Job()
+
+            def post_touch_move(self, idx, x, y, p):
+                calls.append(("move", idx, x, y))
+                return _Job()
+
+            def post_touch_up(self, idx):
+                calls.append(("up", idx))
+                return _Job()
+
+        adb = AdbTouchBackend(controller=_Ctrl())
+        ok = adb.move_3d(1.0, 0.0, duration_s=0.01)
+        self.assertTrue(ok)
+        self.assertEqual(calls[0][0], "down")
+        self.assertEqual(calls[1], ("move", 1, 285, 560))
+        self.assertEqual(calls[2], ("up", 1))
+
+
+class ScreenClassifierTests(unittest.TestCase):
+    def setUp(self):
+        self.clf = ScreenClassifier()
+        self.mid_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+
+    def test_classify_live_bazaar_hud_with_quest_and_interact(self):
+        # Paint dark charcoal pill behind interact prompt ROI
+        frame = self.mid_frame.copy()
+        frame[395:435, 830:1060] = (45, 45, 45)
+        boxes = [
+            OCRBox("Esc", (25, 10, 35, 22)),
+            OCRBox("50ms", (32, 65, 45, 18)),
+            OCRBox("Alt 显示鼠标", (10, 695, 95, 20)),
+            OCRBox("魔发小铺开业", (45, 165, 115, 24)),
+            OCRBox("尝试用鲜花染发（0/1）", (52, 198, 175, 24)),
+            OCRBox("妮妙", (890, 405, 50, 26)),
+            OCRBox("当前无法这么做", (560, 175, 160, 30)),
+            OCRBox("离开", (855, 65, 36, 20)),
+            OCRBox("活动中心", (915, 65, 58, 20)),
+            OCRBox("星海唤舟", (985, 65, 58, 20)),
+            OCRBox("街市导览", (1120, 65, 58, 20)),
+            OCRBox("F5", (1128, 18, 24, 18)),
+            OCRBox("背包", (1205, 65, 36, 20)),
+            OCRBox("Tab", (1195, 595, 32, 18)),
+        ]
+        obs = self.clf.classify(frame, boxes)
+        self.assertEqual(obs.state, GameState.MAIN_HUD_BAZAAR)
+        self.assertEqual(obs.location, "bazaar")
+        self.assertTrue(obs.cursor_locked)
+        self.assertEqual(obs.ping_ms, 50)
+        self.assertEqual(obs.toast_text, "当前无法这么做")
+        self.assertIsNotNone(obs.active_quest)
+        self.assertEqual(obs.active_quest.title, "魔发小铺开业")
+        self.assertEqual(obs.active_quest.current, 0)
+        self.assertEqual(obs.active_quest.total, 1)
+        self.assertIsNotNone(obs.interact_prompt)
+        self.assertEqual(obs.interact_prompt.target, "妮妙")
+
+    def test_classify_dialogue_and_homestead_and_overlays(self):
+        # Warm cream dialogue bubble
+        dlg_frame = self.mid_frame.copy()
+        dlg_frame[530:685, 355:925] = (195, 232, 242)  # BGR warm cream
+        obs_dlg = self.clf.classify(
+            dlg_frame,
+            [
+                OCRBox("妮妙", (370, 488, 54, 32)),
+                OCRBox("在施展美丽的魔法之前", (385, 575, 260, 30)),
+            ],
+        )
+        self.assertEqual(obs_dlg.state, GameState.DIALOGUE_TEXT)
+        self.assertEqual(obs_dlg.dialogue_speaker, "妮妙")
+
+        obs_build = self.clf.classify(self.mid_frame, ["星球建设", "家园布置", "网格吸附", "区域负荷 120/1000"])
+        self.assertEqual(obs_build.state, GameState.HOMESTEAD_BUILD_MODE)
+
+        obs_terrain = self.clf.classify(self.mid_frame, ["地形改造", "铺设道路", "建造桥梁"])
+        self.assertEqual(obs_terrain.state, GameState.HOMESTEAD_TERRAIN_MODE)
+
+        obs_phone = self.clf.classify(self.mid_frame, ["奇物商城", "星海唤舟", "络米足迹", "星球建设", "米友家装"])
+        self.assertEqual(obs_phone.state, GameState.PHONE_MENU)
+
+        obs_exit = self.clf.classify(self.mid_frame, ["确定退出游戏？", "取消", "确认"])
+        self.assertEqual(obs_exit.state, GameState.EXIT_CONFIRM)
+
+
+class StateMachineTests(unittest.TestCase):
+    def test_bfs_routes_and_capability_blocking(self):
+        graph = build_default_state_graph()
+        adb_caps = describe_transport("adb_touch")
+        path = graph.find_path(GameState.MAIN_HUD_HOME, GameState.HOMESTEAD_TERRAIN_MODE, capabilities=adb_caps)
+        self.assertIsNotNone(path)
+        self.assertEqual([e.dst for e in path], [GameState.PHONE_MENU, GameState.HOMESTEAD_BUILD_MODE, GameState.HOMESTEAD_TERRAIN_MODE])
+
+        win_bg_caps = describe_transport("win32_strict_bg", elevated=True, ui_cursor_unlocked=False)
+        blocked = graph.find_path(GameState.MAIN_HUD_HOME, GameState.MAIL_BOX, capabilities=win_bg_caps)
+        self.assertIsNone(blocked)
+
+    def test_engine_executes_multi_hop_navigation_and_saves_trace(self):
+        state_box = {"cur": GameState.MAIN_HUD_HOME}
+
+        def on_action(kind, arg):
+            if state_box["cur"] == GameState.MAIN_HUD_HOME and kind == "press" and arg == "phone":
+                state_box["cur"] = GameState.PHONE_MENU
+            elif state_box["cur"] == GameState.PHONE_MENU and kind == "click":
+                state_box["cur"] = GameState.HOMESTEAD_BUILD_MODE
+
+        def fake_ocr(_frame):
+            if state_box["cur"] == GameState.MAIN_HUD_HOME:
+                return [OCRBox("Esc"), OCRBox("背包"), OCRBox("星湾")]
+            if state_box["cur"] == GameState.PHONE_MENU:
+                return [
+                    OCRBox("奇物商城", (100, 200, 80, 30)),
+                    OCRBox("络米足迹", (200, 200, 80, 30)),
+                    OCRBox("星海唤舟", (300, 200, 80, 30)),
+                    OCRBox("星球建设", (220, 340, 90, 30)),
+                ]
+            return [OCRBox("星球建设"), OCRBox("家园布置"), OCRBox("自由摆放")]
+
+        backend = FakeFullBackend(on_action)
+        engine = StateMachineEngine(backend, fake_ocr)
+        with tempfile.TemporaryDirectory() as td:
+            trace = Path(td) / "trace.json"
+            res = engine.navigate_to(GameState.HOMESTEAD_BUILD_MODE, max_steps=6, trace_path=trace)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.final_state, GameState.HOMESTEAD_BUILD_MODE.value)
+            self.assertEqual(len(res.steps), 2)
+            self.assertTrue(trace.is_file())
+            saved = json.loads(trace.read_text(encoding="utf-8"))
+            self.assertTrue(saved["ok"])
+
+
+class GameplayFacilitiesTests(unittest.TestCase):
+    def test_daily_ledger_rollover_at_0600_and_plan(self):
+        tz = dt.timezone(dt.timedelta(hours=8))
+        self.assertEqual(server_day_key(dt.datetime(2026, 12, 7, 5, 59, tzinfo=tz)), "2026-12-06")
+        self.assertEqual(server_day_key(dt.datetime(2026, 12, 7, 6, 0, tzinfo=tz)), "2026-12-07")
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger = DailyLedger(Path(td) / "daily_ledger.json")
+            ledger.mark("claim_mail", status="done", day_key="2026-12-07")
+            self.assertTrue(ledger.is_done("claim_mail", day_key="2026-12-07"))
+            self.assertFalse(ledger.is_done("claim_mail", day_key="2026-12-08"))
+
+            orch = DailyOrchestrator(ledger=ledger)
+            plan_adb = orch.build_plan(describe_transport("adb_touch"), day_key="2026-12-07")
+            self.assertGreater(plan_adb["runnable_count"], 5)
+            self.assertEqual(plan_adb["blocked_by_backend_count"], 0)
+
+            plan_pc_bg = orch.build_plan(describe_transport("win32_strict_bg", elevated=True), day_key="2026-12-07")
+            self.assertGreater(plan_pc_bg["blocked_by_backend_count"], 5)
+
+    def test_event_classifier_and_anti_spend_guard(self):
+        clf = EventTabClassifier()
+        self.assertEqual(clf.classify("树下七日七盏茶").category, "sign_in")
+        self.assertTrue(clf.classify("树下七日七盏茶").safe_to_auto_claim)
+        self.assertEqual(clf.classify("首充特惠礼包").category, "paid_or_gacha_skip")
+        self.assertFalse(clf.classify("首充特惠礼包").safe_to_auto_claim)
+
+        boxes = [
+            OCRBox("补签", (500, 400, 80, 40)),
+            OCRBox("购买礼包", (600, 400, 90, 40)),
+            OCRBox("已领取", (700, 400, 80, 40)),
+            OCRBox("一键领取", (820, 560, 120, 45)),
+        ]
+        safe = find_safe_claim_button(boxes)
+        self.assertIsNotNone(safe)
+        self.assertEqual(safe.text, "一键领取")
+
+    def test_story_quest_parser_and_dialogue_safety(self):
+        parser = QuestParser()
+        obj = parser.parse(QuestHudInfo("魔发小铺开业", "尝试用鲜花染发（0/1）", 0, 1), nearby_interact="妮妙")
+        self.assertIsNotNone(obj)
+        self.assertEqual(obj.verb, QuestVerb.DYE_OR_DRESS)
+        self.assertEqual(obj.target, "妮妙")
+        self.assertFalse(obj.completed)
+
+        obj2 = parser.parse(QuestHudInfo("家园扩建", "在庭院摆放 3 件家具（1/3）"))
+        self.assertEqual(obj2.verb, QuestVerb.PLACE_FURNITURE)
+        self.assertEqual((obj2.current, obj2.total), (1, 3))
+
+        dlg = DialogueFacility()
+        picked = dlg.choose_option(
+            [OCRBox("先不了", (900, 200, 120, 40)), OCRBox("试试鲜花染发", (900, 260, 140, 40))],
+            prefer_keywords=("染发",),
+        )
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.text, "试试鲜花染发")
+
+    def test_homestead_blueprint_validation_bom_and_resumable_builder(self):
+        bp = starter_island_blueprint()
+        self.assertEqual(bp.validate(), [])
+
+        # Inject collision and bad rotation to verify validator catches them
+        bad = HomesteadBlueprint(
+            name="bad-test",
+            grid_width=20,
+            grid_height=20,
+            max_total_load=10,
+            zones=[ZoneSpec("z1", "区1", 0, 0, 10, 10, max_load=8)],
+            terrain_ops=[TerrainOp("t1", "invalid_kind", 0, 0, 2, 2)],
+            placements=[
+                PlacementSpec("p1", "暖光路灯", "灯具", 2, 2, 2, 2, 45, "z1", 6),
+                PlacementSpec("p2", "花藤长椅", "桌椅", 3, 3, 2, 1, 0, "z1", 6),
+            ],
+        )
+        errs = bad.validate()
+        self.assertTrue(any("类型无效" in e for e in errs))
+        self.assertTrue(any("不是 90° 倍数" in e for e in errs))
+        self.assertTrue(any("网格冲突" in e for e in errs))
+        self.assertTrue(any("总负荷" in e for e in errs))
+
+        planner = HomesteadPlanner()
+        plan = planner.plan(
+            bp,
+            describe_transport("adb_touch"),
+            owned_inventory={"暖光路灯": 1, "守耕稻草人": 1},
+            completed_ids={"path-main-ns"},
+        )
+        self.assertTrue(plan.valid)
+        self.assertTrue(plan.executable_on_backend)
+        self.assertEqual(plan.bom_missing["暖光路灯"], 1)  # need 2, own 1
+        self.assertNotIn("守耕稻草人", plan.bom_missing)
+        self.assertEqual(len(plan.pending_terrain_ops), len(bp.terrain_ops) - 1)
+
+        # End-to-end resumable builder execution on simulated ADB backend
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "homestead_ckpt.json"
+            tiny_bp = HomesteadBlueprint(
+                name="mini-island",
+                grid_width=20,
+                grid_height=20,
+                max_total_load=100,
+                zones=[ZoneSpec("z1", "前院", 0, 0, 19, 19, max_load=100)],
+                placements=[
+                    PlacementSpec("lamp-1", "暖光路灯", "灯具", 4, 4, 1, 1, 90, "z1", 5),
+                    PlacementSpec("lamp-2", "暖光路灯", "灯具", 8, 4, 1, 1, 0, "z1", 5),
+                ],
+            )
+            backend = FakeFullBackend(lambda k, a: None)
+            engine = StateMachineEngine(
+                backend,
+                lambda _f: [
+                    OCRBox("星球建设", (20, 20, 80, 30)),
+                    OCRBox("家园布置", (110, 20, 80, 30)),
+                    OCRBox("灯具", (100, 620, 60, 30)),
+                    OCRBox("暖光路灯", (260, 620, 90, 30)),
+                ],
+            )
+            builder = HomesteadBuilderFacility(checkpoint_path=ckpt)
+            res1 = builder.execute_batch(engine, tiny_bp, max_items=1)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["placed_now"], ["lamp-1"])
+            res2 = builder.execute_batch(engine, tiny_bp, max_items=5)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["placed_now"], ["lamp-2"])
+            self.assertEqual(res2["completed_total"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

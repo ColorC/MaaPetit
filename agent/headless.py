@@ -450,6 +450,274 @@ def cmd_run(args) -> int:
     return EXIT_OK if succeeded else EXIT_FAIL
 
 
+def _extract_ocr_boxes(detail) -> list[Any]:
+    from automator.states import OCRBox
+
+    boxes: list[OCRBox] = []
+    if detail is None or not getattr(detail, "nodes", None):
+        return boxes
+    rec = detail.nodes[-1].recognition
+    items = getattr(rec, "filtered_results", None) or getattr(rec, "all_results", None) or []
+    for item in items:
+        text = getattr(item, "text", None)
+        raw_box = getattr(item, "box", None)
+        score = float(getattr(item, "score", 1.0) or 1.0)
+        if isinstance(item, dict):
+            text = item.get("text", text)
+            raw_box = item.get("box", raw_box)
+            score = float(item.get("score", score) or 1.0)
+        if not text:
+            continue
+        norm = (0, 0, 0, 0)
+        if hasattr(raw_box, "x") and hasattr(raw_box, "y") and hasattr(raw_box, "w") and hasattr(raw_box, "h"):
+            norm = (int(raw_box.x), int(raw_box.y), int(raw_box.w), int(raw_box.h))
+        elif isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            norm = (int(raw_box[0]), int(raw_box[1]), int(raw_box[2]), int(raw_box[3]))
+        boxes.append(OCRBox(text=str(text).strip(), box=norm, score=score))
+    return boxes
+
+
+def _capture_and_observe_win32(out_dir: Path | None = None) -> tuple[int, dict[str, Any], Any, list[Any]]:
+    from automator.states import ScreenClassifier
+
+    status = inspect_window_status()
+    payload: dict[str, Any] = {"window": status, "ok": False}
+    if not status["found"]:
+        payload["state"] = "game_not_running"
+        return EXIT_YIELD, payload, None, []
+    if status["minimized"]:
+        payload["state"] = "game_minimized"
+        return EXIT_YIELD, payload, None, []
+
+    fg_before = status["foreground"]
+    ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
+    payload["screencap_method"] = cap_name
+    payload["screencap_errors"] = errors
+    if ctrl is None:
+        payload["state"] = "screencap_unavailable"
+        return EXIT_YIELD, payload, None, []
+
+    cap = ctrl.post_screencap().wait()
+    frame = ctrl.cached_image if cap.succeeded else None
+    if frame is None:
+        payload["state"] = "screencap_empty"
+        return EXIT_FAIL, payload, None, []
+
+    h, w = frame.shape[:2]
+    payload["frame_size"] = [int(w), int(h)]
+    if out_dir is not None:
+        import cv2
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        shot_path = out_dir / "observe.png"
+        ok_enc, buf = cv2.imencode(".png", frame)
+        if ok_enc:
+            shot_path.write_bytes(buf.tobytes())
+            payload["screenshot"] = str(shot_path)
+
+    _, _, _, Resource, Tasker = _load_maafw()
+    res = Resource()
+    res.use_cpu()
+    ocr_boxes: list[Any] = []
+    if res.post_bundle(PROJECT_ROOT / "resource").wait().succeeded:
+        tasker = Tasker()
+        if tasker.bind(res, ctrl):
+            from maa.pipeline import JOCR
+
+            detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, w, h), expected=[".*"]), frame).wait().get()
+            ocr_boxes = _extract_ocr_boxes(detail)
+
+    obs = ScreenClassifier().classify(frame, ocr_boxes)
+    after = inspect_window_status()
+    payload["foreground_unchanged"] = after["foreground"] == fg_before
+    payload["observation"] = obs.to_dict()
+    payload["ocr_boxes"] = [{"text": b.text, "box": list(b.box), "score": round(b.score, 3)} for b in ocr_boxes[:40]]
+    payload["ok"] = True
+    payload["state"] = "ok"
+    return EXIT_OK, payload, obs, ocr_boxes
+
+
+def cmd_capabilities(args) -> int:
+    from automator.capabilities import describe_transport
+
+    status = inspect_window_status() if args.transport in ("win32", "win32_bg", "win32_strict_bg", "pc_bg") else None
+    elevated = bool(status and status.get("process_elevated"))
+    caps = describe_transport(args.transport, elevated=elevated)
+    payload: dict[str, Any] = {
+        "action": "capabilities",
+        "ok": True,
+        "capabilities": caps.to_dict(),
+    }
+    if status is not None:
+        payload["window"] = status
+    _emit_result(payload, args.out)
+    return EXIT_OK
+
+
+def cmd_observe(args) -> int:
+    from automator.story_facility import QuestParser
+
+    rc, payload, obs, _ = _capture_and_observe_win32(args.out)
+    payload["action"] = "observe"
+    if obs is not None:
+        nearby = obs.interact_prompt.target if obs.interact_prompt else ""
+        parsed = QuestParser().parse(obs.active_quest, nearby_interact=nearby)
+        payload["parsed_quest"] = parsed.to_dict() if parsed else None
+    _emit_result(payload, args.out)
+    return rc
+
+
+def cmd_plan_daily(args) -> int:
+    from automator.capabilities import describe_transport
+    from automator.daily_facility import DailyLedger, DailyOrchestrator
+
+    elevated = _is_process_elevated()
+    caps = describe_transport(args.transport, elevated=elevated)
+    ledger = DailyLedger(args.ledger) if args.ledger else None
+    plan = DailyOrchestrator(ledger=ledger).build_plan(caps)
+    payload = {"action": "plan-daily", "ok": True, "plan": plan}
+    _emit_result(payload, args.out)
+    return EXIT_OK
+
+
+def cmd_plan_story(args) -> int:
+    from automator.capabilities import describe_transport
+    from automator.story_facility import StoryQuestFacility
+
+    elevated = _is_process_elevated()
+    caps = describe_transport(args.transport, elevated=elevated)
+    rc, payload, obs, _ = _capture_and_observe_win32(args.out)
+    payload["action"] = "plan-story"
+    if obs is not None:
+        payload["story_plan"] = StoryQuestFacility().plan_from_observation(obs, caps)
+    _emit_result(payload, args.out)
+    return rc
+
+
+def cmd_plan_homestead(args) -> int:
+    from automator.capabilities import describe_transport
+    from automator.homestead import HomesteadBlueprint, HomesteadPlanner, starter_island_blueprint
+
+    bp = HomesteadBlueprint.load(args.blueprint) if args.blueprint else starter_island_blueprint()
+    inv = json.loads(args.inventory.read_text(encoding="utf-8-sig")) if args.inventory else {}
+    completed: set[str] = set()
+    if args.checkpoint and args.checkpoint.is_file():
+        completed = set(json.loads(args.checkpoint.read_text(encoding="utf-8-sig")).get("completed_ids", []))
+    caps = describe_transport(args.transport, elevated=_is_process_elevated())
+    plan = HomesteadPlanner().plan(bp, caps, owned_inventory=inv, completed_ids=completed)
+    payload = {"action": "plan-homestead", "ok": plan.valid, "plan": plan.to_dict()}
+    _emit_result(payload, args.out)
+    return EXIT_OK if plan.valid else EXIT_FAIL
+
+
+def cmd_export_starter_blueprint(args) -> int:
+    from automator.homestead import starter_island_blueprint
+
+    bp = starter_island_blueprint()
+    bp.save(args.out_file)
+    payload = {
+        "action": "export-starter-blueprint",
+        "ok": True,
+        "path": str(args.out_file),
+        "name": bp.name,
+        "zones": len(bp.zones),
+        "terrain_ops": len(bp.terrain_ops),
+        "placements": len(bp.placements),
+        "validation_errors": bp.validate(),
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_run_facility(args) -> int:
+    from automator.capabilities import Win32StrictBackgroundBackend
+    from automator.daily_facility import DailyLedger, DailyOrchestrator
+    from automator.event_facility import EventAutomationFacility
+    from automator.homestead import HomesteadBlueprint, HomesteadBuilderFacility, starter_island_blueprint
+    from automator.state_machine import StateMachineEngine
+    from automator.story_facility import StoryQuestFacility
+
+    if args.transport not in ("win32", "win32_bg", "win32_strict_bg", "pc_bg"):
+        _emit_result(
+            {
+                "action": "run-facility",
+                "ok": False,
+                "state": "adb_controller_not_connected",
+                "reason": "ADB 触控执行请通过 gamedex 插件或传入已连接的 MaaFramework AdbController。",
+            },
+            args.out,
+        )
+        return EXIT_YIELD
+
+    status = inspect_window_status()
+    if not status["found"] or status["minimized"]:
+        _emit_result({"action": "run-facility", "ok": False, "state": "game_unavailable", "window": status}, args.out)
+        return EXIT_YIELD
+
+    ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
+    if ctrl is None:
+        _emit_result({"action": "run-facility", "ok": False, "state": "screencap_unavailable", "errors": errors}, args.out)
+        return EXIT_YIELD
+
+    _, _, _, Resource, Tasker = _load_maafw()
+    res = Resource()
+    res.use_cpu()
+    res.post_bundle(PROJECT_ROOT / "resource").wait()
+    tasker = Tasker()
+    tasker.bind(res, ctrl)
+    from maa.pipeline import JOCR
+
+    def _cap():
+        job = ctrl.post_screencap().wait()
+        if not job.succeeded or ctrl.cached_image is None:
+            raise RuntimeError("FramePool 截图失败")
+        return ctrl.cached_image
+
+    def _ocr(frame):
+        fh, fw = frame.shape[:2]
+        detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, fw, fh), expected=[".*"]), frame).wait().get()
+        return _extract_ocr_boxes(detail)
+
+    backend = Win32StrictBackgroundBackend(
+        capture_fn=_cap,
+        elevated=bool(status.get("process_elevated")),
+        ui_cursor_unlocked=False,
+    )
+    engine = StateMachineEngine(backend, _ocr)
+
+    if args.facility == "daily":
+        ledger = DailyLedger(args.ledger) if args.ledger else None
+        out = DailyOrchestrator(ledger=ledger).run(engine, dry_run=args.dry_run)
+    elif args.facility == "events":
+        out = EventAutomationFacility().run(engine)
+    elif args.facility == "story":
+        out = StoryQuestFacility().step_once(engine)
+    elif args.facility == "homestead":
+        bp = HomesteadBlueprint.load(args.blueprint) if args.blueprint else starter_island_blueprint()
+        out = HomesteadBuilderFacility(checkpoint_path=args.checkpoint).execute_batch(engine, bp, dry_run=args.dry_run)
+    else:
+        out = {"ok": False, "state": "unknown_facility"}
+
+    payload = {
+        "action": "run-facility",
+        "facility": args.facility,
+        "transport": backend.capabilities.backend,
+        "screencap_method": cap_name,
+        "window": status,
+        "result": out,
+        "ok": bool(out.get("ok")),
+    }
+    blocked = bool(
+        out.get("blocked_capability")
+        or out.get("state") in ("blocked_capability", "navigation_blocked")
+        or out.get("phase") == "blocked_capability"
+    )
+    _emit_result(payload, args.out)
+    if payload["ok"]:
+        return EXIT_OK
+    return EXIT_YIELD if blocked else EXIT_FAIL
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="maapetit-headless", description="MaaPetit zero-focus-steal headless runner")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -462,6 +730,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr = sub.add_parser("probe", help="Read-only background FramePool/PrintWindow capture (+ optional OCR)")
     p_pr.add_argument("--out", type=Path, default=None)
     p_pr.add_argument("--ocr", action="store_true")
+
+    p_cap = sub.add_parser("capabilities", help="Inspect verified input transport capabilities")
+    p_cap.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_cap.add_argument("--out", type=Path, default=None)
+
+    p_obs = sub.add_parser("observe", help="Read-only 24-state screen classification + quest/HUD/badge telemetry")
+    p_obs.add_argument("--out", type=Path, default=None)
+
+    p_pd = sub.add_parser("plan-daily", help="Build T0/T1/T2 daily routine plan for the selected backend")
+    p_pd.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_pd.add_argument("--ledger", type=Path, default=None)
+    p_pd.add_argument("--out", type=Path, default=None)
+
+    p_ps = sub.add_parser("plan-story", help="Observe current HUD quest and generate story state-machine plan")
+    p_ps.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_ps.add_argument("--out", type=Path, default=None)
+
+    p_ph = sub.add_parser("plan-homestead", help="Validate custom homestead blueprint and generate BOM/build plan")
+    p_ph.add_argument("--blueprint", type=Path, default=None)
+    p_ph.add_argument("--inventory", type=Path, default=None)
+    p_ph.add_argument("--checkpoint", type=Path, default=None)
+    p_ph.add_argument("--transport", default="adb_touch", choices=["win32_strict_bg", "adb_touch"])
+    p_ph.add_argument("--out", type=Path, default=None)
+
+    p_exp = sub.add_parser("export-starter-blueprint", help="Export starter full-island homestead blueprint JSON")
+    p_exp.add_argument("--out-file", type=Path, required=True)
+
+    p_rf = sub.add_parser("run-facility", help="Run a high-level facility (daily/events/story/homestead) via state machine")
+    p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead"])
+    p_rf.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_rf.add_argument("--blueprint", type=Path, default=None)
+    p_rf.add_argument("--ledger", type=Path, default=None)
+    p_rf.add_argument("--checkpoint", type=Path, default=None)
+    p_rf.add_argument("--dry-run", action="store_true")
+    p_rf.add_argument("--out", type=Path, default=None)
 
     p_run = sub.add_parser("run", help="Run a task in strict zero-focus-steal background mode")
     p_run.add_argument("--task", required=True, choices=sorted(TASKS))
@@ -482,6 +785,20 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.cmd == "probe":
         return cmd_probe(args)
+    if args.cmd == "capabilities":
+        return cmd_capabilities(args)
+    if args.cmd == "observe":
+        return cmd_observe(args)
+    if args.cmd == "plan-daily":
+        return cmd_plan_daily(args)
+    if args.cmd == "plan-story":
+        return cmd_plan_story(args)
+    if args.cmd == "plan-homestead":
+        return cmd_plan_homestead(args)
+    if args.cmd == "export-starter-blueprint":
+        return cmd_export_starter_blueprint(args)
+    if args.cmd == "run-facility":
+        return cmd_run_facility(args)
     if args.cmd == "run":
         return cmd_run(args)
     return EXIT_FAIL
