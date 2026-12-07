@@ -39,7 +39,7 @@ def _selected_modules(params: dict) -> list[str]:
 @agent_action("DailyRoutineAction", stop_on_failure=True)
 class DailyRoutineAction(CustomAction):
     def run(self, context, argv):
-        runtime = Executors(context)
+        runtime = Executors(context, allow_background=True)
         params = parse_custom_param(argv.custom_action_param)
         check_main_ui = bool(params.get("check_main_ui", True))
         skip_completed = bool(params.get("skip_completed_today", False))
@@ -118,7 +118,7 @@ class DailyModuleAction(CustomAction):
     """Run a single named daily module independently."""
 
     def run(self, context, argv):
-        runtime = Executors(context)
+        runtime = Executors(context, allow_background=True)
         params = parse_custom_param(argv.custom_action_param)
         module_id = str(params.get("module") or "")
         if module_id not in MODULE_REGISTRY:
@@ -139,7 +139,7 @@ class InspectUIAction(CustomAction):
     """Capture a 1280x720 UID-masked screenshot + full OCR box dump for Day-1 calibration."""
 
     def run(self, context, argv):
-        runtime = Executors(context)
+        runtime = Executors(context, allow_background=True)
         params = parse_custom_param(argv.custom_action_param)
         save_snapshot = bool(params.get("save_snapshot", True))
         raw_tag = str(params.get("tag") or "screen").strip()

@@ -11,6 +11,7 @@ from task_control import task_time as time
 
 from .models import GameWindowClosed, NavigationError
 from game_keys import Binding, GameKeys, MACRO_KEYS
+from no_steal import is_strict_no_steal
 
 
 MAX_CAMERA_PIXELS = 8192
@@ -413,6 +414,8 @@ class ForegroundInput:
             return False
         if int(self.user32.GetForegroundWindow() or 0) == int(target_hwnd):
             return True
+        if is_strict_no_steal():
+            return False
         if self.user32.SetForegroundWindow(target_hwnd):
             if int(self.user32.GetForegroundWindow() or 0) == int(target_hwnd):
                 return True
@@ -448,6 +451,8 @@ class ForegroundInput:
             return False
         if self.foreground():
             return bool(self.controller.post_click_key(key).wait().succeeded)
+        if is_strict_no_steal():
+            return bool(self.click_window_key(key))
 
         from mouse_guard import yield_for_user_idle
         if not yield_for_user_idle(
@@ -521,11 +526,13 @@ class ForegroundInput:
         hold_alt: bool = False,
         ref_size: tuple[int, int] = (1280, 720),
     ):
-        """Send a synchronous background left click without stealing focus; briefly borrows OS cursor."""
+        """Send a synchronous background left click without stealing focus; never moves cursor in strict no-steal mode."""
         if not .01 <= seconds <= 1:
             raise NavigationError("后台点击时长参数无效。")
         if self.stopped() or not self.capturable():
             return False
+        if is_strict_no_steal():
+            with_cursor_pos = False
         coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=bool(with_cursor_pos))
         if coords is None:
             return False
@@ -581,11 +588,12 @@ class ForegroundInput:
         end_hold_ms: int = 0,
         ref_size: tuple[int, int] = (1280, 720),
     ) -> bool:
-        """Send a synchronous bounded drag between two points in background by briefly borrowing the cursor."""
+        """Send a synchronous bounded drag between two points in background without stealing focus."""
         if self.stopped() or not self.capturable():
             return False
-        c0 = self._window_point_coords(begin[0], begin[1], ref_size=ref_size, check_work_area=True)
-        c1 = self._window_point_coords(end[0], end[1], ref_size=ref_size, check_work_area=True)
+        borrow = not is_strict_no_steal()
+        c0 = self._window_point_coords(begin[0], begin[1], ref_size=ref_size, check_work_area=borrow)
+        c1 = self._window_point_coords(end[0], end[1], ref_size=ref_size, check_work_area=borrow)
         if c0 is None or c1 is None:
             return False
         lp0, sx0, sy0, cx0, cy0 = c0
@@ -597,7 +605,7 @@ class ForegroundInput:
         use_eased = hold_s > 0.0
         last_lp = lp0
         pressed = False
-        with self._borrowed_cursor(sx0, sy0, enabled=True, lease_ms=500) as cursor_lease:
+        with self._borrowed_cursor(sx0, sy0, enabled=borrow, lease_ms=500) as cursor_lease:
             if not cursor_lease:
                 return False
             wall_time.sleep(0.002)
@@ -612,12 +620,13 @@ class ForegroundInput:
 
                 def _move_bg(cx: int, cy: int, sx: int, sy: int) -> bool:
                     nonlocal last_lp
-                    if not self._screen_point_clickable(sx, sy, margin_px=2, check_work_area=True):
+                    if borrow and not self._screen_point_clickable(sx, sy, margin_px=2, check_work_area=True):
                         return False
                     last_lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
-                    cursor_lease.renew(400)
-                    with self._per_monitor_dpi():
-                        self.user32.SetCursorPos(sx, sy)
+                    if borrow:
+                        cursor_lease.renew(400)
+                        with self._per_monitor_dpi():
+                            self.user32.SetCursorPos(sx, sy)
                     return self._send_window_message(
                         _WM_MOUSEMOVE, _MK_LBUTTON, last_lp, "后台拖动轨迹", allow_post_fallback=True
                     )
@@ -697,10 +706,11 @@ class ForegroundInput:
         step_interval: float = 0.025,
         ref_size: tuple[int, int] = (1280, 720),
     ) -> bool:
-        """Send synchronous WM_MOUSEWHEEL in background by briefly borrowing the cursor."""
+        """Send synchronous WM_MOUSEWHEEL in background without stealing focus or cursor."""
         if self.stopped() or not self.capturable():
             return False
-        coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=True)
+        borrow = not is_strict_no_steal()
+        coords = self._window_point_coords(x, y, ref_size=ref_size, check_work_area=borrow)
         if coords is None:
             return False
         lparam, screen_x, screen_y, _, _ = coords
@@ -709,7 +719,7 @@ class ForegroundInput:
         screen_lparam = ((screen_y & 0xFFFF) << 16) | (screen_x & 0xFFFF)
         repeat = max(1, min(12, int(steps or 1)))
         gap = max(0.0, min(0.2, float(step_interval)))
-        with self._borrowed_cursor(screen_x, screen_y, enabled=True, lease_ms=450) as cursor_ok:
+        with self._borrowed_cursor(screen_x, screen_y, enabled=borrow, lease_ms=450) as cursor_ok:
             if not cursor_ok:
                 return False
             wall_time.sleep(0.002)
@@ -905,10 +915,20 @@ class ForegroundInput:
 
     def force_key_up(self, key):
         # Cleanup only: do not require a working Agent channel or refocus.
+        if is_strict_no_steal() and not self.foreground():
+            if self.user32.IsWindow(self.hwnd):
+                scan = self.user32.MapVirtualKeyW(key, 4)
+                extended = (scan >> 8) in (0xE0, 0xE1)
+                flags = 1 | ((scan & 0xFF) << 16) | (int(extended) << 24) | 0xC0000000
+                up = 0x0105 if key in (18, 164, 165) else 0x0101
+                self.user32.PostMessageW(self.hwnd, up, key, flags)
+            return
         extended = key in {33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 163, 165}
         self.user32.keybd_event(key, 0, 0x0002 | (0x0001 if extended else 0), 0)
 
     def force_mouse_up(self, button):
+        if is_strict_no_steal() and not self.foreground():
+            return
         self.user32.mouse_event({0: 0x0004, 1: 0x0010, 2: 0x0040, 3: 0x0100, 4: 0x0100}[button],
                                 0, 0, button-2 if button >= 3 else 0, 0)
 
@@ -969,6 +989,8 @@ class ForegroundInput:
         if button not in (0, 1, 2, 3, 4):
             raise NavigationError("鼠标按键未登记。")
         self.check()
+        if is_strict_no_steal() and not self.foreground():
+            raise NavigationError("严格后台模式下禁止在游戏非前台时注入全局鼠标按下。")
         self.buttons.add(button)
         # Maa Seize touch_down relocates the cursor before pressing. Scene
         # buttons must only press, otherwise that warp can turn the camera.

@@ -1,0 +1,476 @@
+"""Headless, zero-focus-steal CLI runner for MaaPetit (gamedex integration).
+
+Runs MaaPetit background UI inspection and claim tasks directly via MaaFramework's
+Win32Controller using FramePool/PrintWindow + PostMessage without launching the
+Tauri GUI window, triggering UAC, moving the OS cursor, or stealing foreground focus.
+
+Exit codes (aligned with gamedex hosting conventions):
+  0  - Command / task completed successfully.
+  75 - Safe yield (game window missing/minimized, UIPI elevation mismatch for input,
+       or foreground-only task refused under strict no-steal policy).
+  1  - Execution error / task failed.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+
+AGENT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = AGENT_DIR.parent
+for _candidate in (str(PROJECT_ROOT), str(AGENT_DIR)):
+    if _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
+
+from no_steal import is_strict_no_steal  # noqa: E402
+from start_game import game_window  # noqa: E402
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_YIELD = 75
+
+# Task name -> (pipeline entry node, supports strict zero-focus background mode, description)
+TASKS: dict[str, tuple[str, bool, str]] = {
+    "inspect_daily_ui": ("MaaPetit_InspectDailyUI", True, "只读采图与全屏 OCR 自检（不发送任何键鼠输入）"),
+    "claim_mail": ("MaaPetit_ClaimMail", True, "飞件箱一键领取（后台纯窗口消息）"),
+    "claim_events": ("MaaPetit_ClaimEvents", True, "活动中心签到与安全领奖（后台纯窗口消息）"),
+    "claim_footprints": ("MaaPetit_ClaimFootprints", True, "络米足迹手册领取（后台纯窗口消息）"),
+    "claim_encyclopedia": ("MaaPetit_ClaimEncyclopedia", True, "万象收藏领取（后台纯窗口消息）"),
+    "redeem_codes": ("MaaPetit_RedeemCodes", True, "兑换码兑换（后台纯窗口消息）"),
+    "close_game": ("MaaPetit_CloseGame", True, "向游戏窗口发送 WM_CLOSE 正常关闭"),
+    "claim_bazaar_daily": ("MaaPetit_ClaimBazaarDaily", False, "星空街市每日交游（含 3D 寻路，前台任务）"),
+    "auto_navigate": ("MaaPetit_AutoNavigate", False, "3D 自动寻路（前台任务）"),
+    "fishing_spot": ("MaaPetit_FishingSpot", False, "定点自动钓鱼（前台任务）"),
+    "fishing_coastal": ("MaaPetit_CoastalFishing", False, "海岸巡逻自动钓鱼（前台任务）"),
+    "fishing_bazaar_bridge": ("MaaPetit_BazaarBridgeFishing", False, "星空街市绕桥自动钓鱼（前台任务）"),
+}
+
+
+def _configure_stdio() -> None:
+    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _is_process_elevated() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _query_target_elevation(pid: int) -> bool | None:
+    if os.name != "nt" or pid <= 0:
+        return None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    adv.GetTokenInformation.restype = wintypes.BOOL
+
+    h_proc = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h_proc:
+        return None
+    tok = wintypes.HANDLE()
+    try:
+        if not adv.OpenProcessToken(h_proc, 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+            return None
+        try:
+            elevated = wintypes.DWORD(0)
+            ret = wintypes.DWORD(0)
+            if adv.GetTokenInformation(tok, 20, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(ret)):
+                return bool(elevated.value)
+            return None
+        finally:
+            k32.CloseHandle(tok)
+    finally:
+        k32.CloseHandle(h_proc)
+
+
+def inspect_window_status() -> dict[str, Any]:
+    """Read-only status check of the running PetitPlanet window and UIPI boundary."""
+    proc_elevated = _is_process_elevated()
+    info: dict[str, Any] = {
+        "checked_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "strict_no_steal": is_strict_no_steal(),
+        "process_elevated": proc_elevated,
+        "found": False,
+        "hwnd": None,
+        "class_name": None,
+        "pid": None,
+        "title": None,
+        "client_size": None,
+        "minimized": None,
+        "foreground": None,
+        "target_elevated": None,
+        "uipi_input_blocked": False,
+    }
+    if os.name != "nt":
+        info["reason"] = "Windows only"
+        return info
+
+    found = game_window()
+    if not found:
+        info["reason"] = "PetitPlanet window not found"
+        return info
+
+    hwnd, class_name = found
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.IsIconic.argtypes = [wintypes.HWND]
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetClientRect.restype = wintypes.BOOL
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    pid = wintypes.DWORD(0)
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    rect = wintypes.RECT()
+    u32.GetClientRect(hwnd, ctypes.byref(rect))
+    title_buf = ctypes.create_unicode_buffer(257)
+    u32.GetWindowTextW(hwnd, title_buf, len(title_buf))
+
+    target_elevated = _query_target_elevation(int(pid.value))
+    uipi_blocked = bool(target_elevated and not proc_elevated)
+
+    info.update(
+        found=True,
+        hwnd=int(hwnd),
+        class_name=class_name,
+        pid=int(pid.value),
+        title=title_buf.value,
+        client_size=[int(rect.right - rect.left), int(rect.bottom - rect.top)],
+        minimized=bool(u32.IsIconic(hwnd)),
+        foreground=int(u32.GetForegroundWindow() or 0) == int(hwnd),
+        target_elevated=target_elevated,
+        uipi_input_blocked=uipi_blocked,
+    )
+    if uipi_blocked:
+        info["uipi_note"] = (
+            "PetitPlanet.exe runs elevated (requireAdministrator); medium-IL processes cannot "
+            "deliver Win32 messages across UIPI. Run from an elevated session/task to send input."
+        )
+    return info
+
+
+def _load_maafw():
+    maafw_dir = PROJECT_ROOT / "maafw"
+    if maafw_dir.is_dir():
+        os.environ["MAAFW_BINARY_PATH"] = str(maafw_dir)
+    from maa.controller import Win32Controller
+    from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+    from maa.library import Library
+    from maa.resource import Resource
+    from maa.tasker import Tasker
+
+    if maafw_dir.is_dir():
+        Library.open(maafw_dir)
+    return Win32Controller, MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum, Resource, Tasker
+
+
+def _connect_background_controller(hwnd: int, *, read_only: bool = False):
+    Win32Controller, InputEnum, CapEnum, _, _ = _load_maafw()
+    input_method = InputEnum.Null if read_only else InputEnum.PostMessage
+    candidates = (
+        ("FramePool", CapEnum.FramePool),
+        ("PrintWindow", CapEnum.PrintWindow),
+        ("DXGI_DesktopDup_Window", CapEnum.DXGI_DesktopDup_Window),
+    )
+    errors: list[str] = []
+    for name, cap_method in candidates:
+        try:
+            ctrl = Win32Controller(hwnd, cap_method, input_method, input_method)
+            ctrl.set_screenshot_target_short_side(720)
+            if ctrl.post_connection().wait().succeeded:
+                return ctrl, name, errors
+            errors.append(f"{name}: connect failed")
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    return None, None, errors
+
+
+def _emit_result(payload: dict[str, Any], out_dir: Path | None) -> None:
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "result.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def cmd_list_tasks(_args) -> int:
+    rows = [
+        {"name": name, "entry": entry, "background_safe": bg, "description": desc}
+        for name, (entry, bg, desc) in TASKS.items()
+    ]
+    print(json.dumps({"strict_no_steal": is_strict_no_steal(), "tasks": rows}, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_status(args) -> int:
+    status = inspect_window_status()
+    _emit_result(status, args.out)
+    return EXIT_OK if status["found"] else EXIT_YIELD
+
+
+def cmd_probe(args) -> int:
+    status = inspect_window_status()
+    result: dict[str, Any] = {"action": "probe", "window": status, "ok": False}
+    if not status["found"]:
+        result["state"] = "game_not_running"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+    if status["minimized"]:
+        result["state"] = "game_minimized"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+
+    fg_before = status["foreground"]
+    ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
+    result["screencap_method"] = cap_name
+    result["screencap_errors"] = errors
+    if ctrl is None:
+        result["state"] = "screencap_unavailable"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+
+    cap = ctrl.post_screencap().wait()
+    frame = ctrl.cached_image if cap.succeeded else None
+    if frame is None:
+        result["state"] = "screencap_empty"
+        _emit_result(result, args.out)
+        return EXIT_FAIL
+
+    h, w = frame.shape[:2]
+    non_black_ratio = float((frame > 8).any(axis=2).mean())
+    result["frame_size"] = [int(w), int(h)]
+    result["non_black_ratio"] = round(non_black_ratio, 4)
+
+    if args.out is not None:
+        import cv2
+
+        args.out.mkdir(parents=True, exist_ok=True)
+        shot_path = args.out / "probe.png"
+        ok, buf = cv2.imencode(".png", frame)
+        if ok:
+            shot_path.write_bytes(buf.tobytes())
+            result["screenshot"] = str(shot_path)
+
+    if args.ocr:
+        _, _, _, Resource, Tasker = _load_maafw()
+        res = Resource()
+        res.use_cpu()
+        if res.post_bundle(PROJECT_ROOT / "resource").wait().succeeded:
+            tasker = Tasker()
+            if tasker.bind(res, ctrl):
+                from maa.pipeline import JOCR
+
+                detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, w, h), expected=[".*"]), frame).wait().get()
+                texts: list[str] = []
+                if detail and detail.nodes:
+                    rec = detail.nodes[-1].recognition
+                    for item in (getattr(rec, "filtered_results", None) or getattr(rec, "all_results", None) or []):
+                        t = getattr(item, "text", None)
+                        if t:
+                            texts.append(str(t).strip())
+                result["ocr_count"] = len(texts)
+                result["ocr_sample"] = texts[:25]
+
+    after = inspect_window_status()
+    result["foreground_unchanged"] = after["foreground"] == fg_before
+    result["ok"] = non_black_ratio > 0.01
+    result["state"] = "ok" if result["ok"] else "blank_frame"
+    _emit_result(result, args.out)
+    return EXIT_OK if result["ok"] else EXIT_FAIL
+
+
+def cmd_run(args) -> int:
+    if args.task not in TASKS:
+        _emit_result({"ok": False, "state": "unknown_task", "task": args.task}, args.out)
+        return EXIT_FAIL
+
+    entry, bg_safe, _ = TASKS[args.task]
+    os.environ.setdefault("MAAPETIT_FAIL_ON_FOREGROUND_REQUIRED", "1")
+    read_only_task = args.task == "inspect_daily_ui"
+
+    status = inspect_window_status()
+    result: dict[str, Any] = {
+        "action": "run",
+        "task": args.task,
+        "entry": entry,
+        "background_safe": bg_safe,
+        "strict_no_steal": is_strict_no_steal(),
+        "window": status,
+        "ok": False,
+    }
+    if not status["found"]:
+        result["state"] = "game_not_running"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+    if status["minimized"]:
+        result["state"] = "game_minimized"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+    if is_strict_no_steal() and not bg_safe and not status["foreground"]:
+        result["state"] = "foreground_required_refused"
+        result["reason"] = f"任务 {args.task} 依赖前台控制，严格不抢鼠标和前台模式下已安全让路。"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+    if not read_only_task and status["uipi_input_blocked"]:
+        result["state"] = "uipi_elevation_required"
+        result["reason"] = status.get("uipi_note")
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+
+    _, _, _, Resource, Tasker = _load_maafw()
+    log_dir = (args.out / "maafw") if args.out else (PROJECT_ROOT / "logs" / "headless")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    Tasker.set_log_dir(str(log_dir))
+    Tasker.set_save_on_error(True)
+
+    ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=read_only_task)
+    result["screencap_method"] = cap_name
+    result["screencap_errors"] = errors
+    if ctrl is None:
+        result["state"] = "screencap_unavailable"
+        _emit_result(result, args.out)
+        return EXIT_YIELD
+
+    res = Resource()
+    res.use_cpu()
+    if not res.post_bundle(PROJECT_ROOT / "resource").wait().succeeded:
+        result["state"] = "resource_load_failed"
+        _emit_result(result, args.out)
+        return EXIT_FAIL
+
+    from registration import local_registration
+
+    extra_param = json.loads(args.param) if args.param else {}
+    override: dict[str, Any] = {
+        "MaaPetit_FocusLost": {"custom_action_param": {"mode": "background"}},
+        "MaaPetit_DisplayProfile": {"custom_action_param": {"profile": args.display}},
+    }
+    if extra_param:
+        override[entry] = {"custom_action_param": extra_param}
+
+    t0 = time.monotonic()
+    with local_registration(res) as handlers:
+        import agent.action.bazaar_bridge_fishing  # noqa: F401
+        import agent.action.claim_tasks  # noqa: F401
+        import agent.action.close_game  # noqa: F401
+        import agent.action.coastal_fishing  # noqa: F401
+        import agent.action.daily_config  # noqa: F401
+        import agent.action.daily_tasks  # noqa: F401
+        import agent.action.exploration  # noqa: F401
+        import agent.action.fishing  # noqa: F401
+        import agent.action.game_key  # noqa: F401
+        import agent.action.start_game  # noqa: F401
+        import agent.recognition.ui_template  # noqa: F401
+
+    tasker = Tasker()
+    if not tasker.bind(res, ctrl):
+        result["state"] = "tasker_bind_failed"
+        _emit_result(result, args.out)
+        return EXIT_FAIL
+
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            tasker.post_stop()
+        except Exception:
+            pass
+
+    timer = threading.Timer(max(10, int(args.timeout)), _on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        detail = tasker.post_task(entry, override).wait().get()
+    finally:
+        timer.cancel()
+        for handler in handlers.values():
+            cb = getattr(handler, "callback_finished", None)
+            if cb is not None:
+                cb.wait(timeout=5.0)
+        try:
+            tasker.post_stop().wait()
+        except Exception:
+            pass
+
+    elapsed_s = round(time.monotonic() - t0, 2)
+    succeeded = bool(detail and detail.status.succeeded) and not timed_out
+    result.update(
+        ok=succeeded,
+        state="timeout" if timed_out else ("ok" if succeeded else "failed"),
+        elapsed_seconds=elapsed_s,
+    )
+    _emit_result(result, args.out)
+    return EXIT_OK if succeeded else EXIT_FAIL
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="maapetit-headless", description="MaaPetit zero-focus-steal headless runner")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list-tasks", help="List available tasks and background-safety flags")
+
+    p_st = sub.add_parser("status", help="Read-only PetitPlanet window & UIPI check")
+    p_st.add_argument("--out", type=Path, default=None)
+
+    p_pr = sub.add_parser("probe", help="Read-only background FramePool/PrintWindow capture (+ optional OCR)")
+    p_pr.add_argument("--out", type=Path, default=None)
+    p_pr.add_argument("--ocr", action="store_true")
+
+    p_run = sub.add_parser("run", help="Run a task in strict zero-focus-steal background mode")
+    p_run.add_argument("--task", required=True, choices=sorted(TASKS))
+    p_run.add_argument("--out", type=Path, default=None)
+    p_run.add_argument("--timeout", type=int, default=300)
+    p_run.add_argument("--param", default="", help="JSON object passed as custom_action_param for the task entry")
+    p_run.add_argument("--display", default="Windowed16x9", choices=["Windowed16x9", "Fullscreen16x10"])
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    args = build_parser().parse_args(argv)
+    if args.cmd == "list-tasks":
+        return cmd_list_tasks(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "probe":
+        return cmd_probe(args)
+    if args.cmd == "run":
+        return cmd_run(args)
+    return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

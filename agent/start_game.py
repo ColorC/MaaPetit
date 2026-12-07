@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "logs/startup" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f")+"-launch.json")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from file_io import write_json
+from no_steal import is_strict_no_steal
 
 PROGRAMS = ("PetitPlanet.exe",)
 GAME_CLASSES = ("UnityWndClass", "UnrealWindow")
@@ -83,6 +84,8 @@ def focus_window(hwnd):
         return False
     if user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd):
         return True
+    if is_strict_no_steal():
+        return False
 
     current_thread = kernel32.GetCurrentThreadId()
     foreground_thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
@@ -299,9 +302,14 @@ class LauncherRuntime:
         self.resource.use_cpu()
         if not self.resource.post_bundle(ROOT / "resource").wait().succeeded:
             raise RuntimeError("无法加载启动器识别所需的项目资源。")
+        input_method = (
+            MaaWin32InputMethodEnum.PostMessage
+            if is_strict_no_steal()
+            else MaaWin32InputMethodEnum.Seize
+        )
         self.controller = Win32Controller(
             hwnd, MaaWin32ScreencapMethodEnum.PrintWindow,
-            MaaWin32InputMethodEnum.Seize, MaaWin32InputMethodEnum.Seize)
+            input_method, input_method)
         self.controller.set_screenshot_target_long_side(1280)
         if not self.controller.post_connection().wait().succeeded:
             raise RuntimeError("无法连接官方启动器窗口。")
@@ -450,7 +458,7 @@ def prepare_game(timeout, record):
     while hwnd and remaining >= 30:
         preparing_at = time.monotonic()
         with startup_step(record, "focus_game"):
-            if not focus_window(hwnd):
+            if not is_strict_no_steal() and not focus_window(hwnd):
                 raise RuntimeError("未能自动将星布谷地切到前台，请检查窗口状态和权限后重试。")
         with startup_step(record, "load_game_resource"):
             resource = Resource()
@@ -468,13 +476,26 @@ def prepare_game(timeout, record):
             # FramePool crash observed in the helper process), and fall back to
             # PrintWindow on dual-monitor / cross-GPU environments where ScreenDC fails.
             controller = None
-            for cap_name, cap_method in (
-                ("ScreenDC", MaaWin32ScreencapMethodEnum.ScreenDC),
-                ("PrintWindow", MaaWin32ScreencapMethodEnum.PrintWindow),
-            ):
+            input_method = (
+                MaaWin32InputMethodEnum.PostMessage
+                if is_strict_no_steal()
+                else MaaWin32InputMethodEnum.Seize
+            )
+            cap_candidates = (
+                (
+                    ("FramePool", MaaWin32ScreencapMethodEnum.FramePool),
+                    ("PrintWindow", MaaWin32ScreencapMethodEnum.PrintWindow),
+                )
+                if is_strict_no_steal()
+                else (
+                    ("ScreenDC", MaaWin32ScreencapMethodEnum.ScreenDC),
+                    ("PrintWindow", MaaWin32ScreencapMethodEnum.PrintWindow),
+                )
+            )
+            for cap_name, cap_method in cap_candidates:
                 candidate = Win32Controller(
                     hwnd, cap_method,
-                    MaaWin32InputMethodEnum.Seize, MaaWin32InputMethodEnum.Seize)
+                    input_method, input_method)
                 candidate.set_screenshot_target_short_side(720)
                 if candidate.post_connection().wait().succeeded:
                     controller = candidate

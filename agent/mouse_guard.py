@@ -714,7 +714,9 @@ def guarded_borrowed_cursor(
     yield_user: bool = True,
 ):
     """Yield for active user mouse input, intercept & accumulate motion during borrow, and restore with delta."""
-    if not enabled:
+    from no_steal import is_strict_no_steal
+
+    if not enabled or is_strict_no_steal():
         yield BorrowLease(True)
         return
     pair = _apis()

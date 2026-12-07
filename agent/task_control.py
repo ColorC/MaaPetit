@@ -10,6 +10,7 @@ from weakref import WeakSet
 
 from client_config import node_action_params
 from navigation.models import GameWindowClosed, NavigationError
+from no_steal import ForegroundRequiredError, fail_on_foreground_required, is_strict_no_steal
 from game_view import GameFrameSizeError, display_profile, require_game_frame
 from message_log import write_message
 from diagnostics import FailureEvidence
@@ -105,13 +106,19 @@ class ForegroundSession:
 
     def _focus_lost_mode(self):
         try:
-            mode = str(node_action_params(self.context, "MaaPetit_FocusLost").get("mode") or "pause").strip().lower()
-            return mode if mode in {"pause", "return", "background"} else "pause"
+            mode = str(node_action_params(self.context, "MaaPetit_FocusLost").get("mode") or "background").strip().lower()
+            if mode not in {"pause", "return", "background"}:
+                return "background"
+            if is_strict_no_steal() and mode == "return":
+                return "pause"
+            return mode
         except Exception:
             traceback.print_exc()
-            return "pause"
+            return "background"
 
     def _returns_to_game(self):
+        if is_strict_no_steal():
+            return False
         return self._focus_lost_mode() == "return"
 
     def background_mode(self):
@@ -198,8 +205,14 @@ class ForegroundSession:
             if self.stopped():
                 raise TaskStopped("任务已停止。")
             self.started = True
-            # Keep automatic startup focus for foreground tasks, never steal focus in background UI mode.
-            if not self._background_observation and not bg_capable and not adapter.foreground():
+            # Keep automatic startup focus only when focus-steal is explicitly allowed;
+            # never steal focus in strict no-steal or background UI mode.
+            if (
+                not is_strict_no_steal()
+                and not self._background_observation
+                and not bg_capable
+                and not adapter.foreground()
+            ):
                 if not adapter.controller.post_key_up(18).wait().succeeded:
                     raise NavigationError("未能自动聚焦游戏，请检查窗口连接。")
         if bg_capable:
@@ -237,6 +250,10 @@ class ForegroundSession:
             return
         if self.stopped():
             raise TaskStopped("任务已停止。")
+        if is_strict_no_steal() and fail_on_foreground_required():
+            for inputs in list(self.inputs):
+                inputs.release()
+            raise ForegroundRequiredError("当前处于不抢鼠标和前台模式，该任务要求游戏位于前台，已拒绝抢占前台并安全让路。")
         begin = wall_time.monotonic()
         self.waiting = True
         try:

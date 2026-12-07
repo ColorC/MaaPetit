@@ -19,7 +19,7 @@
       "type": "select",
       "label": "$option.FocusLostBehavior.label",
       "description": "$option.FocusLostBehavior.description",
-      "default_case": "Pause",
+      "default_case": "Background",
       "cases": [
         {
           "name": "Pause",
