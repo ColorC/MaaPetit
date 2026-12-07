@@ -226,7 +226,7 @@ class StateMachineEngine:
             xs, ys = act.split(":", 1)[1].split(",", 1)
             return self.backend.click(int(xs), int(ys), post_delay=settle), f"click({xs},{ys})"
         if act == "exit_dialogue_choice":
-            exit_kws = ("再见", "先不了", "没什么事", "没事了", "下次再说", "离开", "取消")
+            exit_kws = ("再见", "下次再来", "先不了", "没什么事", "没事了", "下次再说", "离开", "取消")
             hit = next(
                 (b for kw in exit_kws for b in boxes if kw in b.text and (b.box == (0, 0, 0, 0) or b.x >= 760)),
                 None,

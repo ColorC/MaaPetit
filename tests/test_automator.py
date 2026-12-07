@@ -662,6 +662,20 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertEqual(dlg_over_sell.state, GameState.DIALOGUE_CHOICE)
         self.assertIn("高价收购家具?", dlg_over_sell.dialogue_choices)
 
+        # 8. Live overworld HUD rendered over ghosted dialogue choices must classify as MAIN_HUD_HOME
+        hud_over_ghost_dlg = clf.classify(
+            None,
+            [
+                OCRBox("活动中心", (856, 70, 72, 22)),
+                OCRBox("星海唤舟", (937, 70, 72, 22)),
+                OCRBox("络米足迹", (1104, 70, 72, 22)),
+                OCRBox("背包", (1205, 71, 35, 20)),
+                OCRBox("高价收购家具?", (920, 165, 146, 26)),
+                OCRBox("找你聊聊天！", (918, 360, 123, 27)),
+            ],
+        )
+        self.assertEqual(hud_over_ghost_dlg.state, GameState.MAIN_HUD_HOME)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -484,9 +484,9 @@ class ScreenClassifier:
             or (ping_ms is not None and not phone_clock_present)
         )
 
-        # Live right-side NPC dialogue choice pills (may render ON TOP of ghosted Shop/Backpack!)
+        # Live right-side NPC dialogue choice pills (hidden when top-right HUD is active on overworld!)
         live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
-        if len(live_choice_pills) >= 2 and not cursor_locked:
+        if len(live_choice_pills) >= 2 and not cursor_locked and not (has_coords and top_right_hud_hits >= 2):
             return WorldObservation(
                 state=GameState.DIALOGUE_CHOICE,
                 confidence=0.95,
