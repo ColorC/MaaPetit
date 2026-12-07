@@ -39,7 +39,7 @@ EXIT_YIELD = 75
 
 # Task name -> (pipeline entry node, supports strict zero-focus background mode, description)
 TASKS: dict[str, tuple[str, bool, str]] = {
-    "inspect_daily_ui": ("MaaPetit_InspectDailyUI", True, "只读采图与全屏 OCR 自检（不发送任何键鼠输入）"),
+    "inspect_daily_ui": ("MaaPetit_InspectUI", True, "只读采图与全屏 OCR 自检（不发送任何键鼠输入）"),
     "claim_mail": ("MaaPetit_ClaimMail", True, "飞件箱一键领取（后台纯窗口消息）"),
     "claim_events": ("MaaPetit_ClaimEvents", True, "活动中心签到与安全领奖（后台纯窗口消息）"),
     "claim_footprints": ("MaaPetit_ClaimFootprints", True, "络米足迹手册领取（后台纯窗口消息）"),
@@ -48,7 +48,7 @@ TASKS: dict[str, tuple[str, bool, str]] = {
     "close_game": ("MaaPetit_CloseGame", True, "向游戏窗口发送 WM_CLOSE 正常关闭"),
     "claim_bazaar_daily": ("MaaPetit_ClaimBazaarDaily", False, "星空街市每日交游（含 3D 寻路，前台任务）"),
     "auto_navigate": ("MaaPetit_AutoNavigate", False, "3D 自动寻路（前台任务）"),
-    "fishing_spot": ("MaaPetit_FishingSpot", False, "定点自动钓鱼（前台任务）"),
+    "fishing_spot": ("MaaPetit_Fishing", False, "定点自动钓鱼（前台任务）"),
     "fishing_coastal": ("MaaPetit_CoastalFishing", False, "海岸巡逻自动钓鱼（前台任务）"),
     "fishing_bazaar_bridge": ("MaaPetit_BazaarBridgeFishing", False, "星空街市绕桥自动钓鱼（前台任务）"),
 }
@@ -178,7 +178,11 @@ def inspect_window_status() -> dict[str, Any]:
     return info
 
 
+_MAAFW_OPENED = False
+
+
 def _load_maafw():
+    global _MAAFW_OPENED
     maafw_dir = PROJECT_ROOT / "maafw"
     if maafw_dir.is_dir():
         os.environ["MAAFW_BINARY_PATH"] = str(maafw_dir)
@@ -188,8 +192,9 @@ def _load_maafw():
     from maa.resource import Resource
     from maa.tasker import Tasker
 
-    if maafw_dir.is_dir():
+    if maafw_dir.is_dir() and not _MAAFW_OPENED:
         Library.open(maafw_dir)
+        _MAAFW_OPENED = True
     return Win32Controller, MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum, Resource, Tasker
 
 

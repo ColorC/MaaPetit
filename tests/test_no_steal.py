@@ -177,6 +177,11 @@ class TestNoStealControllerAndSession(unittest.TestCase):
             fake_u32.BringWindowToTop.assert_not_called()
 
     def test_headless_task_catalog_covers_background_claim_tasks(self) -> None:
+        pipeline_nodes: set[str] = set()
+        for p in (ROOT / "resource" / "pipeline").glob("*.json"):
+            pipeline_nodes.update(json.loads(p.read_text(encoding="utf-8-sig")).keys())
+        for name, (entry, _bg, _desc) in headless.TASKS.items():
+            self.assertIn(entry, pipeline_nodes, f"headless task {name} entry {entry!r} not in resource/pipeline")
         for name in ("inspect_daily_ui", "claim_mail", "claim_events", "claim_footprints", "claim_encyclopedia", "redeem_codes"):
             self.assertIn(name, headless.TASKS)
             self.assertTrue(headless.TASKS[name][1], f"{name} should be marked background_safe")
