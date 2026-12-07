@@ -373,7 +373,11 @@ def cmd_run(args) -> int:
 
     from registration import local_registration
 
-    extra_param = json.loads(args.param) if args.param else {}
+    extra_param: dict[str, Any] = {}
+    if getattr(args, "param_file", None):
+        extra_param = json.loads(Path(args.param_file).read_text(encoding="utf-8-sig"))
+    elif args.param:
+        extra_param = json.loads(args.param)
     override: dict[str, Any] = {
         "MaaPetit_FocusLost": {"custom_action_param": {"mode": "background"}},
         "MaaPetit_DisplayProfile": {"custom_action_param": {"profile": args.display}},
@@ -456,6 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--out", type=Path, default=None)
     p_run.add_argument("--timeout", type=int, default=300)
     p_run.add_argument("--param", default="", help="JSON object passed as custom_action_param for the task entry")
+    p_run.add_argument("--param-file", type=Path, default=None, help="Path to JSON file for custom_action_param")
     p_run.add_argument("--display", default="Windowed16x9", choices=["Windowed16x9", "Fullscreen16x10"])
     return ap
 
