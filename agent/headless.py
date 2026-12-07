@@ -186,6 +186,9 @@ def _load_maafw():
     maafw_dir = PROJECT_ROOT / "maafw"
     if maafw_dir.is_dir():
         os.environ["MAAFW_BINARY_PATH"] = str(maafw_dir)
+    # Import AgentServer (via registration) BEFORE Library.open so it never
+    # resets Library.framework() ctypes argtypes after handles are allocated.
+    from registration import local_registration  # noqa: F401
     from maa.controller import Win32Controller
     from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
     from maa.library import Library
@@ -392,17 +395,17 @@ def cmd_run(args) -> int:
 
     t0 = time.monotonic()
     with local_registration(res) as handlers:
-        import agent.action.bazaar_bridge_fishing  # noqa: F401
-        import agent.action.claim_tasks  # noqa: F401
-        import agent.action.close_game  # noqa: F401
-        import agent.action.coastal_fishing  # noqa: F401
-        import agent.action.daily_config  # noqa: F401
-        import agent.action.daily_tasks  # noqa: F401
-        import agent.action.exploration  # noqa: F401
-        import agent.action.fishing  # noqa: F401
-        import agent.action.game_key  # noqa: F401
-        import agent.action.start_game  # noqa: F401
-        import agent.recognition.ui_template  # noqa: F401
+        from action import bazaar_bridge_fishing as _bazaar_bridge_fishing  # noqa: F401
+        from action import claim_tasks as _claim_tasks  # noqa: F401
+        from action import close_game as _close_game  # noqa: F401
+        from action import coastal_fishing as _coastal_fishing  # noqa: F401
+        from action import daily_config as _daily_config  # noqa: F401
+        from action import daily_tasks as _daily_tasks  # noqa: F401
+        from action import exploration as _exploration  # noqa: F401
+        from action import fishing as _fishing  # noqa: F401
+        from action import game_key as _game_key  # noqa: F401
+        from action import start_game as _start_game  # noqa: F401
+        from recognition import ui_template as _ui_template  # noqa: F401
 
     tasker = Tasker()
     if not tasker.bind(res, ctrl):
