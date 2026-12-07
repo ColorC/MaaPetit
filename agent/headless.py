@@ -201,6 +201,50 @@ def _load_maafw():
     return Win32Controller, MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum, Resource, Tasker
 
 
+def _connect_adb_controller(
+    adb_path: str,
+    address: str,
+    *,
+    mumu_path: str = "",
+    mumu_index: int | None = None,
+):
+    _load_maafw()
+    from maa.controller import AdbController
+    from maa.define import MaaAdbInputMethodEnum, MaaAdbScreencapMethodEnum
+
+    maafw_dir = Path(os.environ.get("MAAFW_BINARY_PATH") or (PROJECT_ROOT / "maafw"))
+    agent_bin = maafw_dir / "MaaAgentBinary"
+    cfg: dict[str, Any] = {}
+    if mumu_path and mumu_index is not None:
+        cfg = {
+            "extras": {
+                "mumu": {
+                    "enable": True,
+                    "path": mumu_path,
+                    "index": int(mumu_index),
+                }
+            }
+        }
+    errors: list[str] = []
+    try:
+        ctrl = AdbController(
+            adb_path=adb_path,
+            address=address,
+            screencap_methods=MaaAdbScreencapMethodEnum.Default,
+            input_methods=MaaAdbInputMethodEnum.Default,
+            config=cfg,
+            agent_path=str(agent_bin) if agent_bin.is_dir() else AdbController.AGENT_BINARY_PATH,
+        )
+        ctrl.set_screenshot_target_short_side(720)
+        if ctrl.post_connection().wait().succeeded:
+            method_label = f"Adb(MuMu#{mumu_index})" if cfg else "Adb"
+            return ctrl, method_label, errors
+        errors.append(f"adb connect failed ({address})")
+    except Exception as exc:
+        errors.append(f"adb exception ({address}): {exc}")
+    return None, None, errors
+
+
 def _connect_background_controller(hwnd: int, *, read_only: bool = False):
     Win32Controller, InputEnum, CapEnum, _, _ = _load_maafw()
     # Use PostMessage (never Seize / WithCursorPos); read-only probes never post any input.
@@ -554,10 +598,83 @@ def cmd_capabilities(args) -> int:
     return EXIT_OK
 
 
+def _capture_and_observe_adb(
+    adb_path: str,
+    adb_serial: str,
+    *,
+    mumu_path: str = "",
+    mumu_index: int | None = None,
+    out_dir: Path | None = None,
+) -> tuple[int, dict[str, Any], Any, list[Any]]:
+    from automator.states import ScreenClassifier
+
+    payload: dict[str, Any] = {
+        "transport": "adb_touch",
+        "adb_serial": adb_serial,
+        "mumu_index": mumu_index,
+        "ok": False,
+    }
+    ctrl, cap_name, errors = _connect_adb_controller(
+        adb_path, adb_serial, mumu_path=mumu_path, mumu_index=mumu_index
+    )
+    payload["screencap_method"] = cap_name
+    payload["screencap_errors"] = errors
+    if ctrl is None:
+        payload["state"] = "adb_connect_failed"
+        return EXIT_YIELD, payload, None, []
+
+    cap = ctrl.post_screencap().wait()
+    frame = ctrl.cached_image if cap.succeeded else None
+    if frame is None:
+        payload["state"] = "screencap_empty"
+        return EXIT_FAIL, payload, None, []
+
+    h, w = frame.shape[:2]
+    payload["frame_size"] = [int(w), int(h)]
+    if out_dir is not None:
+        import cv2
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        shot_path = out_dir / "observe.png"
+        ok_enc, buf = cv2.imencode(".png", frame)
+        if ok_enc:
+            shot_path.write_bytes(buf.tobytes())
+            payload["screenshot"] = str(shot_path)
+
+    _, _, _, Resource, Tasker = _load_maafw()
+    res = Resource()
+    res.use_cpu()
+    ocr_boxes: list[Any] = []
+    if res.post_bundle(PROJECT_ROOT / "resource").wait().succeeded:
+        tasker = Tasker()
+        if tasker.bind(res, ctrl):
+            from maa.pipeline import JOCR
+
+            detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, w, h), expected=[".*"]), frame).wait().get()
+            ocr_boxes = _extract_ocr_boxes(detail)
+
+    obs = ScreenClassifier().classify(frame, ocr_boxes)
+    payload["foreground_unchanged"] = True
+    payload["observation"] = obs.to_dict()
+    payload["ocr_boxes"] = [{"text": b.text, "box": list(b.box), "score": round(b.score, 3)} for b in ocr_boxes[:40]]
+    payload["ok"] = True
+    payload["state"] = "ok"
+    return EXIT_OK, payload, obs, ocr_boxes
+
+
 def cmd_observe(args) -> int:
     from automator.story_facility import QuestParser
 
-    rc, payload, obs, _ = _capture_and_observe_win32(args.out)
+    if getattr(args, "transport", "win32_strict_bg") == "adb_touch":
+        rc, payload, obs, _ = _capture_and_observe_adb(
+            args.adb_path,
+            args.adb_serial,
+            mumu_path=args.mumu_path,
+            mumu_index=args.mumu_index,
+            out_dir=args.out,
+        )
+    else:
+        rc, payload, obs, _ = _capture_and_observe_win32(args.out)
     payload["action"] = "observe"
     if obs is not None:
         nearby = obs.interact_prompt.target if obs.interact_prompt else ""
@@ -586,7 +703,16 @@ def cmd_plan_story(args) -> int:
 
     elevated = _is_process_elevated()
     caps = describe_transport(args.transport, elevated=elevated)
-    rc, payload, obs, _ = _capture_and_observe_win32(args.out)
+    if args.transport == "adb_touch" and getattr(args, "adb_serial", ""):
+        rc, payload, obs, _ = _capture_and_observe_adb(
+            args.adb_path,
+            args.adb_serial,
+            mumu_path=args.mumu_path,
+            mumu_index=args.mumu_index,
+            out_dir=args.out,
+        )
+    else:
+        rc, payload, obs, _ = _capture_and_observe_win32(args.out)
     payload["action"] = "plan-story"
     if obs is not None:
         payload["story_plan"] = StoryQuestFacility().plan_from_observation(obs, caps)
@@ -630,34 +756,57 @@ def cmd_export_starter_blueprint(args) -> int:
 
 
 def cmd_run_facility(args) -> int:
-    from automator.capabilities import Win32StrictBackgroundBackend
+    from automator.capabilities import AdbTouchBackend, Win32StrictBackgroundBackend
     from automator.daily_facility import DailyLedger, DailyOrchestrator
     from automator.event_facility import EventAutomationFacility
     from automator.homestead import HomesteadBlueprint, HomesteadBuilderFacility, starter_island_blueprint
     from automator.state_machine import StateMachineEngine
     from automator.story_facility import StoryQuestFacility
 
-    if args.transport not in ("win32", "win32_bg", "win32_strict_bg", "pc_bg"):
-        _emit_result(
-            {
-                "action": "run-facility",
-                "ok": False,
-                "state": "adb_controller_not_connected",
-                "reason": "ADB 触控执行请通过 gamedex 插件或传入已连接的 MaaFramework AdbController。",
-            },
-            args.out,
+    status: dict[str, Any] | None = None
+    if args.transport == "adb_touch":
+        if not getattr(args, "adb_path", "") or not getattr(args, "adb_serial", ""):
+            _emit_result(
+                {
+                    "action": "run-facility",
+                    "ok": False,
+                    "state": "adb_args_required",
+                    "reason": "使用 adb_touch 需要提供 --adb-path 与 --adb-serial（可选 --mumu-path / --mumu-index）。",
+                },
+                args.out,
+            )
+            return EXIT_YIELD
+        ctrl, cap_name, errors = _connect_adb_controller(
+            args.adb_path,
+            args.adb_serial,
+            mumu_path=args.mumu_path,
+            mumu_index=args.mumu_index,
         )
-        return EXIT_YIELD
+        if ctrl is None:
+            _emit_result({"action": "run-facility", "ok": False, "state": "adb_connect_failed", "errors": errors}, args.out)
+            return EXIT_YIELD
+        backend: Any = AdbTouchBackend(controller=ctrl, serial=args.adb_serial)
+    else:
+        status = inspect_window_status()
+        if not status["found"] or status["minimized"]:
+            _emit_result({"action": "run-facility", "ok": False, "state": "game_unavailable", "window": status}, args.out)
+            return EXIT_YIELD
+        ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
+        if ctrl is None:
+            _emit_result({"action": "run-facility", "ok": False, "state": "screencap_unavailable", "errors": errors}, args.out)
+            return EXIT_YIELD
 
-    status = inspect_window_status()
-    if not status["found"] or status["minimized"]:
-        _emit_result({"action": "run-facility", "ok": False, "state": "game_unavailable", "window": status}, args.out)
-        return EXIT_YIELD
+        def _cap_win32():
+            job = ctrl.post_screencap().wait()
+            if not job.succeeded or ctrl.cached_image is None:
+                raise RuntimeError("FramePool 截图失败")
+            return ctrl.cached_image
 
-    ctrl, cap_name, errors = _connect_background_controller(status["hwnd"], read_only=True)
-    if ctrl is None:
-        _emit_result({"action": "run-facility", "ok": False, "state": "screencap_unavailable", "errors": errors}, args.out)
-        return EXIT_YIELD
+        backend = Win32StrictBackgroundBackend(
+            capture_fn=_cap_win32,
+            elevated=bool(status.get("process_elevated")),
+            ui_cursor_unlocked=False,
+        )
 
     _, _, _, Resource, Tasker = _load_maafw()
     res = Resource()
@@ -667,22 +816,11 @@ def cmd_run_facility(args) -> int:
     tasker.bind(res, ctrl)
     from maa.pipeline import JOCR
 
-    def _cap():
-        job = ctrl.post_screencap().wait()
-        if not job.succeeded or ctrl.cached_image is None:
-            raise RuntimeError("FramePool 截图失败")
-        return ctrl.cached_image
-
     def _ocr(frame):
         fh, fw = frame.shape[:2]
         detail = tasker.post_recognition("OCR", JOCR(roi=(0, 0, fw, fh), expected=[".*"]), frame).wait().get()
         return _extract_ocr_boxes(detail)
 
-    backend = Win32StrictBackgroundBackend(
-        capture_fn=_cap,
-        elevated=bool(status.get("process_elevated")),
-        ui_cursor_unlocked=False,
-    )
     engine = StateMachineEngine(backend, _ocr)
 
     if args.facility == "daily":
@@ -736,6 +874,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--out", type=Path, default=None)
 
     p_obs = sub.add_parser("observe", help="Read-only 24-state screen classification + quest/HUD/badge telemetry")
+    p_obs.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_obs.add_argument("--adb-path", default="")
+    p_obs.add_argument("--adb-serial", default="")
+    p_obs.add_argument("--mumu-path", default="")
+    p_obs.add_argument("--mumu-index", type=int, default=None)
     p_obs.add_argument("--out", type=Path, default=None)
 
     p_pd = sub.add_parser("plan-daily", help="Build T0/T1/T2 daily routine plan for the selected backend")
@@ -745,6 +888,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ps = sub.add_parser("plan-story", help="Observe current HUD quest and generate story state-machine plan")
     p_ps.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_ps.add_argument("--adb-path", default="")
+    p_ps.add_argument("--adb-serial", default="")
+    p_ps.add_argument("--mumu-path", default="")
+    p_ps.add_argument("--mumu-index", type=int, default=None)
     p_ps.add_argument("--out", type=Path, default=None)
 
     p_ph = sub.add_parser("plan-homestead", help="Validate custom homestead blueprint and generate BOM/build plan")
@@ -760,6 +907,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf = sub.add_parser("run-facility", help="Run a high-level facility (daily/events/story/homestead) via state machine")
     p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead"])
     p_rf.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
+    p_rf.add_argument("--adb-path", default="")
+    p_rf.add_argument("--adb-serial", default="")
+    p_rf.add_argument("--mumu-path", default="")
+    p_rf.add_argument("--mumu-index", type=int, default=None)
     p_rf.add_argument("--blueprint", type=Path, default=None)
     p_rf.add_argument("--ledger", type=Path, default=None)
     p_rf.add_argument("--checkpoint", type=Path, default=None)
