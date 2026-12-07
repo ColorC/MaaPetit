@@ -429,6 +429,103 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertEqual(android_hud.active_quest.current, 0)
         self.assertEqual(android_hud.active_quest.total, 10)
 
+        # Live Android 小栖地 screen must classify as HOMESTEAD_BUILD_MODE (NOT MAIN_HUD_HOME)
+        xiaoxidi = clf.classify(
+            None,
+            [
+                OCRBox("小栖地", (120, 30, 70, 29)),
+                OCRBox("星蓝图", (345, 31, 71, 28)),
+                OCRBox("装饰能力", (950, 23, 86, 29)),
+                OCRBox("悠然野餐地", (120, 250, 104, 23)),
+                OCRBox("UID:104895187", (1124, 700, 118, 18)),
+            ],
+        )
+        self.assertEqual(xiaoxidi.state, GameState.HOMESTEAD_BUILD_MODE)
+
+        # Live Android 备忘录 screen must classify as MEMO_QUEST_LOG (NOT DIALOGUE_CHOICE)
+        memo = clf.classify(
+            None,
+            [
+                OCRBox("主要备忘", (120, 35, 90, 28)),
+                OCRBox("故事备忘", (25, 150, 75, 25)),
+                OCRBox("生活备忘", (25, 260, 75, 25)),
+                OCRBox("取消追踪", (1070, 610, 110, 30)),
+            ],
+        )
+        self.assertEqual(memo.state, GameState.MEMO_QUEST_LOG)
+
+        # Live Android HUD rendered over ghosted Phone icons must classify as MAIN_HUD_HOME
+        hud_over_ghost_phone = clf.classify(
+            None,
+            [
+                OCRBox("67ms", (34, 72, 55, 19)),
+                OCRBox("各种赚钱小妙招", (58, 172, 166, 27)),
+                OCRBox("向格连出售生物((0/10))", (58, 209, 224, 30)),
+                OCRBox("奇物商城", (160, 310, 70, 20)),
+                OCRBox("万象收藏", (160, 420, 70, 20)),
+                OCRBox("星海唤舟", (270, 310, 70, 20)),
+                OCRBox("活动中心", (856, 70, 72, 22)),
+                OCRBox("背包", (1205, 71, 35, 20)),
+            ],
+        )
+        self.assertEqual(hud_over_ghost_phone.state, GameState.MAIN_HUD_HOME)
+
+        # Live Android Backpack over ghosted Phone + HUD must classify as BACKPACK
+        backpack_over_ghost = clf.classify(
+            None,
+            [
+                OCRBox("67ms", (34, 72, 55, 19)),
+                OCRBox("便携餐食包", (105, 650, 110, 26)),
+                OCRBox("默认顺序", (950, 650, 100, 26)),
+                OCRBox("奇物商城", (160, 310, 70, 20)),
+                OCRBox("万象收藏", (160, 420, 70, 20)),
+                OCRBox("星海唤舟", (270, 310, 70, 20)),
+            ],
+        )
+        self.assertEqual(backpack_over_ghost.state, GameState.BACKPACK)
+
+        # Genuine live Android Phone with clock 19:51 classifies as PHONE_MENU
+        genuine_phone = clf.classify(
+            None,
+            [
+                OCRBox("19:51", (150, 52, 65, 22)),
+                OCRBox("Oxyoda", (150, 95, 95, 24)),
+                OCRBox("奇物商城", (160, 220, 70, 20)),
+                OCRBox("星海唤舟", (270, 220, 70, 20)),
+                OCRBox("活动中心", (380, 220, 70, 20)),
+                OCRBox("万象收藏", (160, 350, 70, 20)),
+            ],
+        )
+        self.assertEqual(genuine_phone.state, GameState.PHONE_MENU)
+
+        # Sell quest parsing ("向格连出售生物（0/10）")
+        sell_obj = QuestParser().parse(QuestHudInfo("各种赚钱小妙招", "向格连出售生物（0/10）", 0, 10))
+        self.assertIsNotNone(sell_obj)
+        self.assertEqual(sell_obj.verb, QuestVerb.SELL_TRADE)
+        self.assertEqual(sell_obj.target, "格连")
+
+        # Tutorial spotlight "跳过" auto-dismiss during navigate_to
+        tut_state = {"dismissed": False, "closed": False}
+
+        def tut_action(kind, arg):
+            if kind == "click" and arg[0] > 1100 and arg[1] > 600:
+                tut_state["dismissed"] = True
+            elif tut_state["dismissed"] and kind in ("click", "press"):
+                tut_state["closed"] = True
+
+        def tut_ocr(_frame):
+            if tut_state["closed"]:
+                return [OCRBox("活动中心", (856, 70, 72, 22)), OCRBox("背包", (1205, 71, 35, 20))]
+            boxes = [OCRBox("万象收藏", (60, 40, 90, 26)), OCRBox("当前收藏值", (40, 580, 95, 24))]
+            if not tut_state["dismissed"]:
+                boxes.append(OCRBox("跳过", (1120, 645, 100, 45)))
+            return boxes
+
+        tut_engine = StateMachineEngine(FakeFullBackend(tut_action), tut_ocr)
+        tut_res = tut_engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
+        self.assertTrue(tut_res.ok)
+        self.assertTrue(tut_state["dismissed"])
+
         with tempfile.TemporaryDirectory() as td:
             mgr = Path(td) / "nx_main" / "MuMuManager.exe"
             mgr.parent.mkdir(parents=True)

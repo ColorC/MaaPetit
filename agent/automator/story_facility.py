@@ -23,6 +23,7 @@ class QuestVerb(str, Enum):
     FARM_PLANT_WATER = "farm_plant_water"
     TAKE_PHOTO = "take_photo"
     DELIVER_ORDER = "deliver_order"
+    SELL_TRADE = "sell_trade"
     INTERACT_OBJECT = "interact_object"
     UNKNOWN = "unknown"
 
@@ -214,6 +215,23 @@ class QuestParser:
                 plan_steps=(
                     "在地图追踪收件友邻并3D导航抵达",
                     "按 [F] 交互提交配送包裹并推进结算对话",
+                ),
+            )
+
+        # 8.5 Sell / Trade with merchant (e.g. "向格连出售生物（0/10）", "高价收购家具")
+        if any(kw in clean for kw in ("出售", "卖出", "售卖", "高价收购")):
+            npc = next((n for n in KNOWN_NPCS if n in clean), nearby_interact or "格连")
+            return QuestObjective(
+                quest_title=title,
+                raw_objective=raw_obj,
+                verb=QuestVerb.SELL_TRADE,
+                target=npc,
+                current=cur,
+                total=tot,
+                required_capabilities=("press_key", "click_ui", "move_3d"),
+                plan_steps=(
+                    f"经地图定位 {npc} 并 3D 寻路前往",
+                    f"与 {npc} 交互打开收购/出售面板，出售符合任务目标的物品并核验计数增长",
                 ),
             )
 

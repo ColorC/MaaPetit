@@ -999,7 +999,8 @@ def cmd_run_facility(args) -> int:
 
         if args.facility == "daily":
             ledger = DailyLedger(args.ledger) if args.ledger else None
-            out = DailyOrchestrator(ledger=ledger).run(engine, dry_run=args.dry_run)
+            task_ids = [t.strip() for t in (getattr(args, "tasks", "") or "").split(",") if t.strip()] or None
+            out = DailyOrchestrator(ledger=ledger).run(engine, task_ids=task_ids, dry_run=args.dry_run)
         elif args.facility == "events":
             out = EventAutomationFacility().run(engine)
         elif args.facility == "story":
@@ -1097,6 +1098,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--blueprint", type=Path, default=None)
     p_rf.add_argument("--ledger", type=Path, default=None)
     p_rf.add_argument("--checkpoint", type=Path, default=None)
+    p_rf.add_argument("--tasks", default="", help="Optional comma-separated daily task_ids subset")
     p_rf.add_argument("--dry-run", action="store_true")
     p_rf.add_argument("--out", type=Path, default=None)
 

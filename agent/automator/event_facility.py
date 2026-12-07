@@ -7,7 +7,7 @@ from typing import Any, Sequence
 from .state_machine import StateMachineEngine
 from .states import GameState, OCRBox
 
-EVENTS_SIDEBAR_ROI = (15, 110, 270, 520)
+EVENTS_SIDEBAR_ROI = (15, 150, 285, 500)
 EVENTS_CONTENT_ROI = (280, 95, 985, 600)
 
 SAFE_CLAIM_KEYWORDS = ("一键领取", "全部领取", "领取全部", "立即领取", "免费领取", "领取奖励", "签到", "领奖", "领取")
@@ -89,7 +89,14 @@ class EventAutomationFacility:
             tabs.append(self.classifier.classify(txt, b.box))
         return tabs
 
-    def run(self, engine: StateMachineEngine, *, max_scrolls: int = 3, max_claims_per_tab: int = 6) -> dict[str, Any]:
+    def run(
+        self,
+        engine: StateMachineEngine,
+        *,
+        max_scrolls: int = 3,
+        max_claims_per_tab: int = 6,
+        return_home: bool = True,
+    ) -> dict[str, Any]:
         nav = engine.navigate_to(GameState.ACTIVITY_CENTER, max_steps=6)
         if not nav.ok:
             return {
@@ -137,6 +144,9 @@ class EventAutomationFacility:
                 engine.backend.drag(140, 560, 140, 210, duration_ms=320, post_delay=0.5)
             else:
                 break
+
+        if return_home:
+            engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
 
         return {
             "ok": True,

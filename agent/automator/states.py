@@ -170,6 +170,7 @@ CENTER_TOAST_ROI = (420, 130, 440, 120)
 _PROGRESS_RE = re.compile(r"[（(]+\s*(\d+)\s*/\s*(\d+)\s*[）)]*")
 _PING_RE = re.compile(r"(\d{1,4})\s*ms", re.IGNORECASE)
 _UID_RE = re.compile(r"(?:UID[:：\s]*)?(\d{8,11})")
+_CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}$")
 
 EXIT_KEYWORDS = ("退出游戏", "返回登录", "确定退出", "离开游戏")
 REWARD_KEYWORDS = (
@@ -182,12 +183,12 @@ REWARD_KEYWORDS = (
     "恭喜获得",
 )
 PHONE_APP_LABELS = ("奇物商城", "星海唤舟", "星海喚舟", "络米足迹", "万象收藏", "星订单", "小街角", "小栖地", "星球建设", "米友家装", "穿搭", "友呼", "问田", "备忘录")
-HOMESTEAD_BUILD_KEYWORDS = ("星球建设", "家园布置", "自由摆放", "回收家具", "批量回收", "网格吸附", "区域负荷", "旋转家具", "高度调节")
+HOMESTEAD_BUILD_KEYWORDS = ("星球建设", "家园布置", "自由摆放", "回收家具", "批量回收", "网格吸附", "区域负荷", "旋转家具", "高度调节", "小栖地", "星蓝图", "装饰能力")
 HOMESTEAD_TERRAIN_KEYWORDS = ("地形改造", "铺设道路", "挖掘河道", "建造桥梁", "抬升地形", "平整地面", "水体编辑")
 HOMESTEAD_CATALOG_KEYWORDS = ("米友家装", "家具仓库", "我的家具", "装饰方案", "家园蓝图", "一键布置")
 CRAFTING_KEYWORDS = ("创想制造", "创想卡集", "手工台", "开始制作", "批量制作", "所需材料")
 COOKING_KEYWORDS = ("烹饪", "开始烹饪", "菜谱", "放入食材", "便携餐食")
-MEMO_KEYWORDS = ("备忘录", "主线任务", "支线任务", "星海见闻", "任务追踪", "取消追踪")
+MEMO_KEYWORDS = ("备忘录", "故事备忘", "生活备忘", "主要备忘", "友邻备忘", "奖励清单", "主线任务", "支线任务", "星海见闻", "任务追踪", "取消追踪")
 TOAST_KEYWORDS = ("当前无法这么做", "背包已满", "材料不足", "今日已达上限", "距离过远", "负荷已达上限")
 
 
@@ -389,14 +390,61 @@ class ScreenClassifier:
                 matched_signals=["login_kw"],
             )
 
-        # 3.5 Phone overlay (must precede single-app labels since Phone shows multiple app names inside the phone frame)
+        # 3.4 Pre-compute live HUD / Phone clock / Backpack / Memo signals
+        # (Protects against un-cleared Android 12 ghost buffers behind live HUD / Backpack!)
         has_coords = any(b.box != (0, 0, 0, 0) for b in boxes)
+        phone_clock_present = any(
+            _CLOCK_RE.match(b.text.strip()) and (not has_coords or b.in_roi((110, 30, 180, 80)))
+            for b in boxes
+        )
+        tracked_quest_early = _extract_quest_hud(boxes)
+        quest_has_progress = bool(
+            tracked_quest_early is not None
+            and tracked_quest_early.current is not None
+            and tracked_quest_early.total is not None
+        )
+        live_hud_over_ghost = (
+            (quest_has_progress and not phone_clock_present)
+            or (ping_ms is not None and not phone_clock_present)
+        )
+
+        # Backpack panel (may sit over ghosted Phone + HUD on Android 12)
+        if any(kw in all_text for kw in ("默认顺序", "便携餐食包")) or (
+            "背包" in all_text and any(kw in all_text for kw in ("全部", "工具", "家具", "材料", "整理", "消耗品"))
+        ):
+            return WorldObservation(
+                state=GameState.BACKPACK,
+                confidence=0.92,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["backpack_kw"],
+            )
+
+        # Memo / Quest Log (uses cream paper background; must precede Phone & Dialogue!)
+        if any(kw in all_text for kw in ("故事备忘", "生活备忘", "主要备忘", "友邻备忘")) or (
+            sum(1 for kw in MEMO_KEYWORDS if kw in all_text) >= 2
+        ):
+            return WorldObservation(
+                state=GameState.MEMO_QUEST_LOG,
+                confidence=0.92,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["memo_kw"],
+            )
+
+        # 3.5 Phone overlay (must precede single-app labels since Phone shows multiple app names inside the phone frame)
         if has_coords:
             phone_roi_text = " | ".join(b.text for b in boxes if b.in_roi((100, 100, 520, 560)))
             phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in phone_roi_text]
         else:
             phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in all_text]
-        if len(phone_hits) >= 3 and not cursor_locked:
+        if len(phone_hits) >= 3 and not cursor_locked and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.PHONE_MENU,
                 confidence=0.94,
@@ -409,7 +457,7 @@ class ScreenClassifier:
             )
 
         # 4. Homestead edit / terrain / furniture catalog modes (checked before generic UI!)
-        if any(kw in all_text for kw in HOMESTEAD_TERRAIN_KEYWORDS):
+        if any(kw in all_text for kw in HOMESTEAD_TERRAIN_KEYWORDS) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.HOMESTEAD_TERRAIN_MODE,
                 confidence=0.92,
@@ -423,7 +471,7 @@ class ScreenClassifier:
             )
         if any(kw in all_text for kw in HOMESTEAD_CATALOG_KEYWORDS) and not any(
             kw in all_text for kw in ("区域负荷显示", "友邻")
-        ):
+        ) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.HOMESTEAD_CATALOG,
                 confidence=0.90,
@@ -435,7 +483,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["homestead_catalog_kw"],
             )
-        if sum(1 for kw in HOMESTEAD_BUILD_KEYWORDS if kw in all_text) >= 2:
+        if sum(1 for kw in HOMESTEAD_BUILD_KEYWORDS if kw in all_text) >= 2 and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.HOMESTEAD_BUILD_MODE,
                 confidence=0.92,
@@ -486,7 +534,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["footprints_kw"],
             )
-        if any(kw in all_text for kw in ("万象收藏", "当前收藏值", "拾光收藏")) and not cursor_locked:
+        if any(kw in all_text for kw in ("万象收藏", "当前收藏值", "拾光收藏")) and not cursor_locked and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.ENCYCLOPEDIA,
                 confidence=0.91,
@@ -637,12 +685,13 @@ class ScreenClassifier:
             )
 
         # 8. Main 3D Overworld HUD (Bazaar vs Home vs StarSea)
-        hud_score = sum(
+        hud_anchors = sum(
             1
             for kw in ("Esc", "背包", "Tab", "Enter", "Alt 显示鼠标", "星湾", "活动中心", "街市导览", "回自己家", "星海唤舟", "星海喚舟", "络米足迹")
             if kw in all_text
         )
-        if tracked_quest_preview is not None:
+        hud_score = hud_anchors
+        if tracked_quest_preview is not None and (hud_anchors >= 1 or (quest_has_progress and ping_ms is not None)):
             hud_score += 2
         if hud_score >= 2 or cursor_locked:
             in_bazaar = ("街市导览" in all_text) or ("离开" in all_text and "F5" in all_text)
@@ -694,7 +743,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["backpack_kw"],
             )
-        if "奇物商城" in all_text and any(kw in all_text for kw in ("推荐", "每日", "礼包", "兑换")):
+        if "奇物商城" in all_text and any(kw in all_text for kw in ("推荐", "每日", "礼包", "兑换", "新人福利", "适度娱乐", "充值")):
             return WorldObservation(
                 state=GameState.SHOP_CURIO,
                 confidence=0.88,

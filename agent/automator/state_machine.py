@@ -77,13 +77,12 @@ def build_default_state_graph() -> StateGraph:
     # Overworld HUD -> Phone / Direct shortcuts
     for hud in hud_states:
         edges.extend([
-            TransitionEdge(hud, GameState.PHONE_MENU, "press:phone", "press_key", 1, "Esc 打开手机"),
-            TransitionEdge(hud, GameState.ACTIVITY_CENTER, "press:events", "press_key", 1, "F2 打开活动中心"),
-            TransitionEdge(hud, GameState.BACKPACK, "press:backpack", "press_key", 1, "E 打开背包"),
-            TransitionEdge(hud, GameState.MAP_OVERLAY, "press:map", "press_key", 1, "M 打开地图"),
-            TransitionEdge(hud, GameState.MEMO_QUEST_LOG, "press:memo", "press_key", 1, "J 打开备忘录/任务日志"),
-            TransitionEdge(hud, GameState.FOOTPRINTS_BOOK, "press:footprints", "press_key", 1, "L 打开络米足迹"),
-            TransitionEdge(hud, GameState.TOOL_WHEEL, "press:tool_ring", "press_key", 1, "Tab 打开工具环"),
+            TransitionEdge(hud, GameState.PHONE_MENU, "press:phone", "press_key", 1, "打开手机"),
+            TransitionEdge(hud, GameState.ACTIVITY_CENTER, "press:events", "press_key", 1, "打开活动中心"),
+            TransitionEdge(hud, GameState.BACKPACK, "press:backpack", "press_key", 1, "打开背包"),
+            TransitionEdge(hud, GameState.MEMO_QUEST_LOG, "press:memo", "press_key", 1, "打开备忘录/任务日志"),
+            TransitionEdge(hud, GameState.FOOTPRINTS_BOOK, "press:footprints", "press_key", 1, "打开络米足迹"),
+            TransitionEdge(hud, GameState.TOOL_WHEEL, "press:tool_ring", "press_key", 1, "打开工具环"),
         ])
 
     # Bazaar HUD -> Bazaar Guide
@@ -112,9 +111,9 @@ def build_default_state_graph() -> StateGraph:
         TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.HOMESTEAD_TERRAIN_MODE, "click_text:地形改造", "click_ui", 1, "切换地形改造"),
         TransitionEdge(GameState.HOMESTEAD_TERRAIN_MODE, GameState.HOMESTEAD_BUILD_MODE, "click_text:家园布置", "click_ui", 1, "返回家具布置"),
         TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.HOMESTEAD_CATALOG, "click_text:家具仓库", "click_ui", 1, "打开家具仓库"),
-        TransitionEdge(GameState.HOMESTEAD_CATALOG, GameState.HOMESTEAD_BUILD_MODE, "click:1222,40", "click_ui", 1, "返回家具布置"),
-        TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.MAIN_HUD_HOME, "click:1222,40", "click_ui", 1, "退出星球建设回主界面"),
-        TransitionEdge(GameState.HOMESTEAD_TERRAIN_MODE, GameState.MAIN_HUD_HOME, "click:1222,40", "click_ui", 1, "退出地形改造回主界面"),
+        TransitionEdge(GameState.HOMESTEAD_CATALOG, GameState.HOMESTEAD_BUILD_MODE, "click:1214,46", "click_ui", 1, "返回家具布置"),
+        TransitionEdge(GameState.HOMESTEAD_BUILD_MODE, GameState.MAIN_HUD_HOME, "click:1214,46", "click_ui", 1, "退出小栖地/星球建设回主界面"),
+        TransitionEdge(GameState.HOMESTEAD_TERRAIN_MODE, GameState.MAIN_HUD_HOME, "click:1214,46", "click_ui", 1, "退出地形改造回主界面"),
     ])
 
     # Map teleports between major worlds
@@ -212,20 +211,28 @@ class StateMachineEngine:
     def _execute_edge(self, edge: TransitionEdge, boxes: Sequence[OCRBox]) -> tuple[bool, str]:
         self.backend.require(edge.required_capability, edge.description)
         act = edge.action
+        settle = 0.95 if self.backend.capabilities.backend == "adb_touch" else 0.45
         if act.startswith("press:"):
             key = act.split(":", 1)[1]
-            return self.backend.press_key(key), f"press({key})"
+            return self.backend.press_key(key, post_delay=settle), f"press({key})"
         if act.startswith("click:"):
             xs, ys = act.split(":", 1)[1].split(",", 1)
-            return self.backend.click(int(xs), int(ys)), f"click({xs},{ys})"
+            return self.backend.click(int(xs), int(ys), post_delay=settle), f"click({xs},{ys})"
         if act.startswith("click_text:"):
             aliases = [t.strip() for t in act.split(":", 1)[1].split("|") if t.strip()]
             hit = next((b for t in aliases for b in boxes if t in b.text), None)
             if hit is None:
                 return False, f"ocr_not_found({'|'.join(aliases)})"
             cx, cy = hit.center
-            return self.backend.click(cx, cy), f"click_text({hit.text.strip()}@{cx},{cy})"
+            return self.backend.click(cx, cy, post_delay=settle), f"click_text({hit.text.strip()}@{cx},{cy})"
         return False, f"unknown_action({act})"
+
+    @staticmethod
+    def _find_tutorial_skip_box(boxes: Sequence[OCRBox]) -> OCRBox | None:
+        for b in boxes:
+            if b.text.strip() == "跳过" and b.box != (0, 0, 0, 0) and b.in_roi((1050, 600, 230, 120)):
+                return b
+        return None
 
     def navigate_to(
         self,
@@ -242,6 +249,23 @@ class StateMachineEngine:
 
         for step_idx in range(1, max(1, int(max_steps)) + 1):
             _, boxes, obs = self.observe()
+            # Dismiss first-time tutorial spotlight "跳过" button if present (blocks all other taps)
+            skip_box = self._find_tutorial_skip_box(boxes)
+            if skip_box is not None and self.backend.capabilities.supports("click_ui"):
+                sx, sy = skip_box.center
+                self.backend.click(sx, sy, post_delay=0.9)
+                _, boxes, obs = self.observe()
+                steps.append(
+                    StepEvidence(
+                        step=step_idx,
+                        at=dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                        state_before=obs.state.value,
+                        action=f"dismiss_tutorial_skip({sx},{sy})",
+                        state_after=obs.state.value,
+                        ok=True,
+                        detail="跳过首次功能引导遮罩",
+                    )
+                )
             if obs.state in targets:
                 res = StateMachineResult(True, goal_label, obs.state.value, "reached_goal", steps)
                 self._save_trace(res, trace_path)
