@@ -676,6 +676,18 @@ class GameplayFacilitiesTests(unittest.TestCase):
         )
         self.assertEqual(hud_over_ghost_dlg.state, GameState.MAIN_HUD_HOME)
 
+        # 9. Live overworld HUD with ping_ms + UID when passing speech bubbles occlude top-right HUD icons
+        hud_ping_over_ghost_dlg = clf.classify(
+            None,
+            [
+                OCRBox("42ms", (36, 72, 52, 19)),
+                OCRBox("高价收", (920, 165, 80, 26)),
+                OCRBox("我要卖东西。", (918, 292, 128, 30)),
+                OCRBox("UID: 104895187", (1120, 696, 122, 23)),
+            ],
+        )
+        self.assertEqual(hud_ping_over_ghost_dlg.state, GameState.MAIN_HUD_HOME)
+
 
 if __name__ == "__main__":
     unittest.main()

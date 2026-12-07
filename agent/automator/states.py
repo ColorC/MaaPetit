@@ -484,9 +484,14 @@ class ScreenClassifier:
             or (ping_ms is not None and not phone_clock_present)
         )
 
-        # Live right-side NPC dialogue choice pills (hidden when top-right HUD is active on overworld!)
+        # Live right-side NPC dialogue choice pills (hidden when top-right HUD or live ping HUD is active on overworld!)
         live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
-        if len(live_choice_pills) >= 2 and not cursor_locked and not (has_coords and top_right_hud_hits >= 2):
+        if (
+            len(live_choice_pills) >= 2
+            and not cursor_locked
+            and not live_hud_over_ghost
+            and not (has_coords and top_right_hud_hits >= 2)
+        ):
             return WorldObservation(
                 state=GameState.DIALOGUE_CHOICE,
                 confidence=0.95,
@@ -826,6 +831,8 @@ class ScreenClassifier:
         )
         hud_score = hud_anchors
         if tracked_quest_preview is not None and (hud_anchors >= 1 or (quest_has_progress and ping_ms is not None)):
+            hud_score += 2
+        if ping_ms is not None and uid and not phone_clock_present:
             hud_score += 2
         if hud_score >= 2 or cursor_locked:
             in_bazaar = ("街市导览" in all_text) or ("离开" in all_text and "F5" in all_text)
