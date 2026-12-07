@@ -534,7 +534,7 @@ class ScreenClassifier:
             )
 
         # 问田 Farming Ability / Task App (must precede Dialogue because of cream notebook page!)
-        if any(kw in all_text for kw in ("种植能力", "种植课题", "星球已种植耕地")):
+        if any(kw in all_text for kw in ("种植能力", "种植课题", "星球已种植耕地")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.WENTIAN_FARMING,
                 confidence=0.95,
@@ -563,9 +563,10 @@ class ScreenClassifier:
             )
 
         # Memo / Quest Log (uses cream paper background; must precede Phone & Dialogue!)
-        if any(kw in all_text for kw in ("故事备忘", "生活备忘", "主要备忘", "友邻备忘")) or (
-            sum(1 for kw in MEMO_KEYWORDS if kw in all_text) >= 2
-        ):
+        if (
+            any(kw in all_text for kw in ("故事备忘", "生活备忘", "主要备忘", "友邻备忘"))
+            or sum(1 for kw in MEMO_KEYWORDS if kw in all_text) >= 2
+        ) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.MEMO_QUEST_LOG,
                 confidence=0.92,
@@ -636,7 +637,7 @@ class ScreenClassifier:
             )
 
         # 5. Fullscreen UI overlays (Mail, Activity Center, Footprints, Encyclopedia, Map, Memo, Shops, Stations)
-        if any(kw in all_text for kw in ("飞件箱", "日常飞件", "系统飞件")):
+        if any(kw in all_text for kw in ("飞件箱", "日常飞件", "系统飞件")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.MAIL_BOX,
                 confidence=0.95,
@@ -684,9 +685,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["encyclopedia_kw"],
             )
-        if "区域负荷显示" in all_text or (
-            all(kw in all_text for kw in ("友邻", "设施", "房屋"))
-        ):
+        if ("区域负荷显示" in all_text or all(kw in all_text for kw in ("友邻", "设施", "房屋"))) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.MAP_OVERLAY,
                 confidence=0.94,
@@ -697,7 +696,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["map_overlay_kw"],
             )
-        if any(kw in all_text for kw in ("格连菜市", "今日菜价", "收购次数")):
+        if any(kw in all_text for kw in ("格连菜市", "今日菜价", "收购次数")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.CROP_MARKET,
                 confidence=0.93,
@@ -719,7 +718,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["star_express_kw"],
             )
-        if any(kw in all_text for kw in ("守耕稻草人", "田地管理", "作物园管理", "邀请云果")):
+        if any(kw in all_text for kw in ("守耕稻草人", "田地管理", "作物园管理", "邀请云果")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.SCARECROW_FARM,
                 confidence=0.93,
@@ -730,7 +729,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["scarecrow_kw"],
             )
-        if any(kw in all_text for kw in ("每日交游", "街乐果冻")):
+        if any(kw in all_text for kw in ("每日交游", "街乐果冻")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.BAZAAR_GUIDE,
                 confidence=0.92,
@@ -884,7 +883,7 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["backpack_kw"],
             )
-        if "奇物商城" in all_text and any(kw in all_text for kw in ("推荐", "每日", "礼包", "兑换", "新人福利", "适度娱乐", "充值")):
+        if "奇物商城" in all_text and any(kw in all_text for kw in ("推荐", "每日", "礼包", "兑换", "新人福利", "适度娱乐", "充值")) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.SHOP_CURIO,
                 confidence=0.88,
