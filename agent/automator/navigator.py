@@ -153,43 +153,57 @@ def extract_map_pins(
     target_name: str,
     *,
     frame: np.ndarray | None = None,
+    prev_frame: np.ndarray | None = None,
+    fallback_center: bool = False,
 ) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
     """Return `(player_xy, target_xy)` from live `MAP_OVERLAY` OCR boxes.
 
-    Note: The Map renders TWO `"Oxyoda"` labels on the black canvas:
-      - Player Avatar: softer grey (`p95_gray <= 190`, moves with player)
-      - Player House: bright white (`p95_gray > 195`, stationary near bottom)
-    We strictly filter out bright-white House labels when `frame` is provided and keep `60 <= y < 460`
-    so the stationary House pin NEVER hijacks live avatar GPS!
+    On Android 12, panning the Map leaves dim previous-frame ghost `"Oxyoda"` labels
+    (`p95_gray <= 120`) alongside the bright-white live avatar `"Oxyoda"` (`p95_gray >= 210`,
+    high diff against `prev_frame`). Scoring by `(p95 >= 170, diff_mean, p95)` picks the live
+    avatar reliably. Clicking any Map icon pans that target to screen center `(639, 352)`.
     """
     raw_player = [
         b
         for b in boxes
-        if b.text.strip() == "Oxyoda" and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460))
+        if "oxyoda" in b.text.strip().lower() and (b.box == (0, 0, 0, 0) or (20 <= b.y < 470 and b.x < 1020))
     ]
     if frame is not None and frame.ndim == 3 and len(raw_player) >= 1:
-        avatar_only: list[OCRBox] = []
-        for b in raw_player:
+        diff_img = (
+            cv2.absdiff(frame, prev_frame)
+            if (prev_frame is not None and prev_frame.shape == frame.shape)
+            else None
+        )
+
+        def _live_score(b: OCRBox) -> tuple[int, float, float]:
             if b.box == (0, 0, 0, 0):
-                avatar_only.append(b)
-                continue
+                return (1, 0.0, 200.0)
             x0, y0 = max(0, b.x), max(0, b.y)
             x1, y1 = min(frame.shape[1], b.x + b.w), min(frame.shape[0], b.y + b.h)
             patch = frame[y0:y1, x0:x1]
-            if patch.size > 0:
-                p95 = float(np.percentile(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY), 95))
-                if p95 <= 195.0:
-                    avatar_only.append(b)
-        if avatar_only:
-            raw_player = avatar_only
-    raw_player.sort(key=lambda item: item.y)
+            if patch.size == 0:
+                return (0, 0.0, 0.0)
+            p95 = float(np.percentile(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY), 95))
+            d_mean = float(np.mean(diff_img[y0:y1, x0:x1])) if diff_img is not None else 0.0
+            return (1 if p95 >= 170.0 else 0, round(d_mean, 1), round(p95, 1))
+
+        raw_player.sort(key=_live_score, reverse=True)
+    else:
+        raw_player.sort(key=lambda item: item.y)
+
+    match_name = "我的家" if target_name.strip() == "房屋#1" else target_name.strip()
     target_boxes = [
         b
         for b in boxes
-        if target_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460 and b.x < 950))
+        if match_name and match_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460 and b.x < 950))
     ]
     player_xy = raw_player[0].center if raw_player else None
-    target_xy = (target_boxes[0].center[0], target_boxes[0].center[1] + 34) if target_boxes else None
+    if target_boxes:
+        target_xy: tuple[int, int] | None = (target_boxes[0].center[0], target_boxes[0].center[1] + 34)
+    elif fallback_center:
+        target_xy = (639, 352)
+    else:
+        target_xy = None
     return player_xy, target_xy
 
 
@@ -244,12 +258,14 @@ class MapBeaconNavigator:
         target_name: str,
         *,
         category: str = "友邻",
+        click_find: bool = True,
     ) -> dict[str, Any]:
         """Open Map (also wiping ghost canvas black!), locate `target_name`, click `寻找`, return to HUD."""
         nav = engine.navigate_to(GameState.MAP_OVERLAY, max_steps=6)
         if not nav.ok:
             return {"ok": False, "reason": f"cannot_open_map:{nav.reason}"}
 
+        f_before, _, _ = engine.observe()
         matched_x: int | None = None
         matched_cat = category
         last_frame: np.ndarray | None = None
@@ -262,41 +278,34 @@ class MapBeaconNavigator:
             slot_idx = max(1, min(len(MAP_PORTRAIT_XS), int(idx_match.group(2)))) - 1
             tab_pt = MAP_CATEGORY_TABS.get(cat)
             if tab_pt is not None:
-                engine.backend.click(*tab_pt, post_delay=0.75)
+                engine.backend.click(*tab_pt, post_delay=0.7)
             matched_x = MAP_PORTRAIT_XS[slot_idx]
             matched_cat = cat
-            engine.backend.click(matched_x, MAP_PORTRAIT_Y, post_delay=1.25)
+            engine.backend.click(matched_x, MAP_PORTRAIT_Y, post_delay=1.2)
             last_frame, last_boxes, _ = engine.observe()
         else:
             categories_to_try = [category] + [c for c in ("友邻", "设施", "房屋") if c != category]
             for cat in categories_to_try:
                 tab_pt = MAP_CATEGORY_TABS.get(cat)
                 if tab_pt is not None:
-                    engine.backend.click(*tab_pt, post_delay=0.7)
+                    engine.backend.click(*tab_pt, post_delay=0.65)
 
                 cache_key = (cat, target_name)
                 candidate_xs: list[int] = []
                 if cache_key in self._portrait_cache:
-                    cached_x = self._portrait_cache[cache_key]
-                    # Click a different portrait briefly first so the Map camera ALWAYS re-pans cleanly
-                    # to `target_name` instead of staying stuck on Oxyoda's initial map-open center!
-                    other_x = MAP_PORTRAIT_XS[0] if cached_x != MAP_PORTRAIT_XS[0] else MAP_PORTRAIT_XS[1]
-                    engine.backend.click(other_x, MAP_PORTRAIT_Y, post_delay=0.55)
-                    candidate_xs.append(cached_x)
+                    candidate_xs.append(self._portrait_cache[cache_key])
                 for px in MAP_PORTRAIT_XS:
                     if px not in candidate_xs:
                         candidate_xs.append(px)
 
                 for px in candidate_xs:
-                    # 1.15s settle lets the Map smooth-pan animation fully stop on the target before reading pins
                     engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=1.15 if px == candidate_xs[0] and cache_key in self._portrait_cache else 0.75)
                     c_frame, boxes, _ = engine.observe()
                     last_frame = c_frame
                     last_boxes = boxes
                     if self._matches_card(boxes, target_name):
-                        # If discovered on first scan (short 0.75s delay), wait an extra 0.55s for pan settle
                         if cache_key not in self._portrait_cache:
-                            engine.backend.sleep(0.55)
+                            engine.backend.sleep(0.50)
                             c_frame, boxes, _ = engine.observe()
                             last_frame = c_frame
                             last_boxes = boxes
@@ -311,17 +320,24 @@ class MapBeaconNavigator:
             engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
             return {"ok": False, "reason": f"target_not_found_on_map:{target_name}"}
 
-        player_xy, target_xy = extract_map_pins(last_boxes, target_name, frame=last_frame)
+        player_xy, target_xy = extract_map_pins(
+            last_boxes,
+            target_name,
+            frame=last_frame,
+            prev_frame=f_before,
+            fallback_center=bool(idx_match or matched_cat in ("房屋", "设施")),
+        )
 
         find_box = next(
             (b for b in last_boxes if b.text.strip() == "寻找" and (b.box == (0, 0, 0, 0) or b.x >= 950)),
             None,
         )
         already_tracking = any("取消寻找" in b.text for b in last_boxes)
-        if find_box is not None and not already_tracking:
-            engine.backend.click(*find_box.center, post_delay=1.0)
-        elif not already_tracking:
-            engine.backend.click(*MAP_FIND_BTN, post_delay=1.0)
+        if click_find and not already_tracking:
+            if find_box is not None:
+                engine.backend.click(*find_box.center, post_delay=1.0)
+            elif matched_cat == "友邻":
+                engine.backend.click(*MAP_FIND_BTN, post_delay=1.0)
 
         nav_back = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=5)
         return {
@@ -392,37 +408,17 @@ class MapBeaconNavigator:
 
         dx_sign = 1.0
         dy_sign = 1.0
-        map_sign_known = False
-        # If Map shows target is far SOUTH/NORTH of player at start (`|ty - py| > 60`), initialize dy_sign
-        # so off-screen clamped targets behind us walk straight in the right hemisphere until `N米` appears!
-        p0, t0 = init_loc.get("player_xy"), init_loc.get("target_xy")
-        if p0 and t0 and (t0[1] - p0[1]) > 60:
-            dy_sign = -1.0
-            map_sign_known = True
-        elif p0 and t0 and (p0[1] - t0[1]) > 60:
-            dy_sign = 1.0
-            map_sign_known = True
-        last_move: tuple[float, float] = (0.0, dy_sign)
+        last_move: tuple[float, float] = (0.0, 1.0)
         prev_dist_m: int | None = None
         prev_bcn_xy: tuple[int, int] | None = None
+        prev_map_dist: float | None = None
+        cur_map_pxy = init_loc.get("player_xy")
+        cur_map_txy = init_loc.get("target_xy")
         no_progress_streak = 0
-        static_clamp_streak = 0
-        clamp_bypasses = 0
-        clamp_flipped_once = False
+        map_stall_streak = 0
         overshoot_level = 0
         flip_toggle = 0
         arrived_near = False
-
-        if locked_pill is None and arrived_near:
-            return NavigationReport(
-                ok=True,
-                target=target_name,
-                phase="arrived_near_target",
-                steps=len(trace),
-                portrait_x=portrait_x,
-                final_distance_m=last_dist_m,
-                trace=trace,
-            )
 
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
@@ -438,9 +434,18 @@ class MapBeaconNavigator:
                     trace.append({"step": step, "event": "locked_interact", "text": hit.text, "box": list(hit.box)})
                     break
 
-                # Always read `(dist_m, bcn)` on a freshly wiped pure-black frame (zero ghost smears!)
+                # Stage A (Far / Beaconless): When `dist_m` is hidden (>17m off-screen or House/Facility),
+                # use zero-ghost Map GPS `(tx - px, -(ty - py))` directly! Opening Map also wipes HUD black.
+                # Stage B (Near <=17m): Once `dist_m` appears, wipe HUD black & run V5 `dist_m` gradient homing.
                 if step > 1:
-                    frame, boxes, obs = _wipe_black_hud()
+                    if prev_dist_m is not None:
+                        frame, boxes, obs = _wipe_black_hud()
+                    else:
+                        re_loc = self.locate_and_track_on_map(engine, target_name, category=category, click_find=False)
+                        if re_loc.get("ok"):
+                            cur_map_pxy = re_loc.get("player_xy") or cur_map_pxy
+                            cur_map_txy = re_loc.get("target_xy") or cur_map_txy
+                        frame, boxes, obs = engine.observe()
                     pills = detect_dark_interact_pills(frame, boxes)
                     hit = next((p for p in pills if target_name in p.text), None)
                     if hit is not None:
@@ -456,23 +461,61 @@ class MapBeaconNavigator:
                     arrived_near = True
                     trace.append({"step": step, "event": "arrived_near_target", "dist_m": cur_dist_m})
                     break
+
+                # Far-field or beaconless House/Facility: drive straight by zero-ghost live Map GPS!
+                if cur_dist_m is None and cur_map_pxy and cur_map_txy:
+                    mdx = float(cur_map_txy[0] - cur_map_pxy[0])
+                    mdy = float(-(cur_map_txy[1] - cur_map_pxy[1]))
+                    map_dist = math.hypot(mdx, mdy)
+                    step_info: dict[str, Any] = {
+                        "step": step,
+                        "mode": "map_gps",
+                        "player_xy": list(cur_map_pxy),
+                        "target_xy": list(cur_map_txy),
+                        "map_dist": round(map_dist, 1),
+                    }
+                    if not open_dialogue and map_dist <= 48.0:
+                        arrived_near = True
+                        step_info["event"] = "arrived_near_map_target"
+                        trace.append(step_info)
+                        break
+                    if prev_map_dist is not None and (prev_map_dist - map_dist) < 10.0:
+                        map_stall_streak += 1
+                    else:
+                        map_stall_streak = 0
+                    prev_map_dist = map_dist
+
+                    if map_stall_streak >= 2:
+                        ux, uy = last_move
+                        engine.backend.move_3d(-uy * detour_sign, ux * detour_sign, duration_s=1.6)
+                        engine.backend.move_3d(ux, uy, duration_s=1.2)
+                        detour_sign *= -1
+                        map_stall_streak = 0
+                        step_info["action"] = f"map_obstacle_bypass(sign={-detour_sign})"
+                    else:
+                        mmag = map_dist or 1.0
+                        last_move = (mdx / mmag, mdy / mmag)
+                        dur = min(3.2, max(1.0, map_dist / 36.0))
+                        engine.backend.move_3d(mdx, mdy, duration_s=dur)
+                        step_info["action"] = f"map_gps({mdx:.0f},{mdy:.0f},dist={map_dist:.0f},dur={dur:.2f})"
+                    trace.append(step_info)
+                    engine.backend.sleep(0.30)
+                    frame, boxes, obs = engine.observe()
+                    continue
+
                 bcn = detect_cyan_beacon(frame, None, boxes=boxes, prefer_near=prev_bcn_xy)
-                # When `dist_anchor` (`N米`) freshly locks on after an uncertain off-screen clamp flip, reset to
-                # spherical-horizon prior (+1.0, +1.0); if Map already proved target is South, keep dy_sign=-1.0!
-                if bcn is not None and bcn[2] == "dist_anchor" and prev_dist_m is None and dy_sign < 0 and not map_sign_known:
+                if bcn is not None and bcn[2] == "dist_anchor" and prev_dist_m is None:
                     dy_sign = 1.0
-                step_info: dict[str, Any] = {
+                step_info = {
                     "step": step,
                     "beacon": list(bcn) if bcn else None,
                     "dist_m": cur_dist_m,
                     "signs": [dx_sign, dy_sign],
                 }
 
-                # Closed-loop gradient feedback on scalar `dist_m` (or bottom-clamped / static beacon when `dist_m` is hidden)
+                # Closed-loop gradient feedback on scalar `dist_m`
                 if cur_dist_m is not None and prev_dist_m is not None:
-                    static_clamp_streak = 0
                     if cur_dist_m > prev_dist_m:
-                        # Distance got larger -> flip the dominant axis sign!
                         if flip_toggle % 2 == 0:
                             dy_sign *= -1.0
                         else:
@@ -484,38 +527,6 @@ class MapBeaconNavigator:
                         no_progress_streak += 1
                     else:
                         no_progress_streak = 0
-                elif cur_dist_m is None and bcn is not None:
-                    # Distinguish actively approaching/unclamping along the curved horizon (`dx>=38` or `y` dropping)
-                    # from genuinely stalled against an obstacle or wrong hemisphere.
-                    moved_px = (
-                        math.hypot(bcn[0] - prev_bcn_xy[0], bcn[1] - prev_bcn_xy[1])
-                        if prev_bcn_xy is not None
-                        else 999.0
-                    )
-                    unclamping = prev_bcn_xy is not None and (prev_bcn_xy[1] - bcn[1]) >= 8
-                    if bcn[1] >= 565:
-                        if unclamping or moved_px >= 38.0:
-                            static_clamp_streak = 0
-                        else:
-                            static_clamp_streak += 1
-                    else:
-                        if prev_bcn_xy is not None and moved_px < 25.0:
-                            static_clamp_streak += 1
-                        else:
-                            static_clamp_streak = 0
-                    if static_clamp_streak >= 3:
-                        if map_sign_known and clamp_bypasses < 2:
-                            no_progress_streak = 2  # detour around obstacle rather than flipping against Map hemisphere
-                            clamp_bypasses += 1
-                            static_clamp_streak = 0
-                        elif not clamp_flipped_once:
-                            dy_sign *= -1.0
-                            clamp_flipped_once = True
-                            static_clamp_streak = 0
-                            step_info["flipped_signs_on_clamp"] = [dx_sign, dy_sign]
-                        else:
-                            no_progress_streak = 2
-                            static_clamp_streak = 0
                 old_bcn_xy = prev_bcn_xy
                 if cur_dist_m is not None:
                     prev_dist_m = cur_dist_m
@@ -557,31 +568,16 @@ class MapBeaconNavigator:
                         else:
                             dur = 0.56
                     else:
-                        # Long 2.2s stride while clamped at bottom edge (`y>=565`), binary-search halving on X overshoot
-                        if bcn[1] >= 565:
-                            dur = 2.20
+                        if old_bcn_xy is not None and ((old_bcn_xy[0] - 640.0) * (bcn[0] - 640.0) < -4000.0):
+                            overshoot_level = min(3, overshoot_level + 1)
                         else:
-                            if old_bcn_xy is not None and ((old_bcn_xy[0] - 640.0) * (bcn[0] - 640.0) < -4000.0):
-                                overshoot_level = min(3, overshoot_level + 1)
-                            else:
-                                overshoot_level = max(0, overshoot_level - 1)
-                            dur = (1.25, 0.78, 0.56, 0.44)[overshoot_level]
+                            overshoot_level = max(0, overshoot_level - 1)
+                        dur = (1.25, 0.78, 0.56, 0.44)[overshoot_level]
                     engine.backend.move_3d(mx, my, duration_s=dur)
                     step_info["action"] = f"homing({mx:.1f},{my:.1f},m={cur_dist_m},dur={dur:.2f})"
                 else:
-                    # Target temporarily off-screen without beacon -> fallback to fresh Map locate
-                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                    pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
-                    if pxy and txy:
-                        mdx = float(txy[0] - pxy[0])
-                        mdy = float(-(txy[1] - pxy[1]))
-                        mmag = math.hypot(mdx, mdy) or 1.0
-                        last_move = (mdx / mmag, mdy / mmag)
-                        engine.backend.move_3d(mdx, mdy, duration_s=1.5)
-                        step_info["action"] = f"map_fallback({mdx:.0f},{mdy:.0f})"
-                    else:
-                        engine.backend.move_3d(last_move[0], last_move[1], duration_s=1.0)
-                        step_info["action"] = "continue_heading"
+                    engine.backend.move_3d(last_move[0], last_move[1], duration_s=1.0)
+                    step_info["action"] = "continue_heading"
 
                 trace.append(step_info)
                 engine.backend.sleep(0.32)
