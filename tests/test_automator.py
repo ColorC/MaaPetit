@@ -847,6 +847,66 @@ class GameplayFacilitiesTests(unittest.TestCase):
         )
         self.assertEqual(obs_hud_over_dlg.state, GameState.MAIN_HUD_HOME)
 
+        # 22. Indexed Map target ("房屋#1") navigates straight via 房屋 slot #1 and arrives when dist_m <= arrive_dist_m
+        from automator.navigator import MapBeaconNavigator
+
+        nav_state = {"screen": "hud", "step": 0, "moves": []}
+
+        def nav_action(kind, arg):
+            if kind == "press" and arg == "phone":
+                nav_state["screen"] = "phone"
+            elif kind == "click":
+                x, y = arg
+                if nav_state["screen"] == "phone" and 240 <= x <= 380 and 500 <= y <= 620:
+                    nav_state["screen"] = "map"
+                elif x < 140 and y < 100:
+                    nav_state["screen"] = "map"
+                elif x > 1180 and y < 80 and nav_state["screen"] in ("map", "phone"):
+                    nav_state["screen"] = "hud"
+            elif kind == "press" and arg in ("map", "m"):
+                nav_state["screen"] = "map"
+            elif kind == "press" and arg in ("menu", "esc") and nav_state["screen"] in ("map", "phone"):
+                nav_state["screen"] = "hud"
+            elif kind == "move_3d":
+                nav_state["moves"].append(arg)
+                nav_state["step"] += 1
+
+        def nav_ocr(_frame):
+            if nav_state["screen"] == "phone":
+                return [
+                    OCRBox("13:15", (40, 20, 60, 24)),
+                    OCRBox("奇物商城", (160, 220, 70, 20)),
+                    OCRBox("星海唤舟", (270, 220, 70, 20)),
+                    OCRBox("万象收藏", (160, 350, 70, 20)),
+                    OCRBox("地图", (290, 548, 40, 24)),
+                ]
+            if nav_state["screen"] == "map":
+                return [
+                    OCRBox("友邻", (130, 490, 50, 24)),
+                    OCRBox("设施", (280, 490, 50, 24)),
+                    OCRBox("房屋", (435, 490, 50, 24)),
+                    OCRBox("区域负荷显示", (1000, 660, 100, 22)),
+                    OCRBox("Oxyoda", (534, 106, 80, 24)),
+                    OCRBox("寻找", (1090, 488, 50, 24)),
+                ]
+            if nav_state["step"] == 0:
+                return [
+                    OCRBox("活动中心", (856, 70, 72, 22)),
+                    OCRBox("背包", (1205, 71, 35, 20)),
+                    OCRBox("12米", (660, 520, 40, 22)),
+                ]
+            return [
+                OCRBox("活动中心", (856, 70, 72, 22)),
+                OCRBox("背包", (1205, 71, 35, 20)),
+                OCRBox("2米", (640, 410, 40, 22)),
+            ]
+
+        nav_engine = StateMachineEngine(FakeFullBackend(nav_action), nav_ocr)
+        nav_rep = MapBeaconNavigator().walk_to_target(nav_engine, "房屋#1", category="房屋", open_dialogue=False)
+        self.assertTrue(nav_rep.ok)
+        self.assertEqual(nav_rep.phase, "arrived_near_target")
+        self.assertEqual(nav_rep.final_distance_m, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

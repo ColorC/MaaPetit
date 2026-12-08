@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import math
+import re
 from typing import Any, Sequence
 
 import cv2
@@ -249,49 +250,62 @@ class MapBeaconNavigator:
         if not nav.ok:
             return {"ok": False, "reason": f"cannot_open_map:{nav.reason}"}
 
-        categories_to_try = [category] + [c for c in ("友邻", "设施", "房屋") if c != category]
         matched_x: int | None = None
         matched_cat = category
         last_frame: np.ndarray | None = None
         last_boxes: list[OCRBox] = []
 
-        for cat in categories_to_try:
+        # Support indexed Map targets like "房屋#1", "设施#2", "友邻#3" directly without OCR card text dependency
+        idx_match = re.fullmatch(r"(友邻|设施|房屋)#(\d+)", target_name.strip())
+        if idx_match:
+            cat = idx_match.group(1)
+            slot_idx = max(1, min(len(MAP_PORTRAIT_XS), int(idx_match.group(2)))) - 1
             tab_pt = MAP_CATEGORY_TABS.get(cat)
             if tab_pt is not None:
-                engine.backend.click(*tab_pt, post_delay=0.7)
+                engine.backend.click(*tab_pt, post_delay=0.75)
+            matched_x = MAP_PORTRAIT_XS[slot_idx]
+            matched_cat = cat
+            engine.backend.click(matched_x, MAP_PORTRAIT_Y, post_delay=1.25)
+            last_frame, last_boxes, _ = engine.observe()
+        else:
+            categories_to_try = [category] + [c for c in ("友邻", "设施", "房屋") if c != category]
+            for cat in categories_to_try:
+                tab_pt = MAP_CATEGORY_TABS.get(cat)
+                if tab_pt is not None:
+                    engine.backend.click(*tab_pt, post_delay=0.7)
 
-            cache_key = (cat, target_name)
-            candidate_xs: list[int] = []
-            if cache_key in self._portrait_cache:
-                cached_x = self._portrait_cache[cache_key]
-                # Click a different portrait briefly first so the Map camera ALWAYS re-pans cleanly
-                # to `target_name` instead of staying stuck on Oxyoda's initial map-open center!
-                other_x = MAP_PORTRAIT_XS[0] if cached_x != MAP_PORTRAIT_XS[0] else MAP_PORTRAIT_XS[1]
-                engine.backend.click(other_x, MAP_PORTRAIT_Y, post_delay=0.55)
-                candidate_xs.append(cached_x)
-            for px in MAP_PORTRAIT_XS:
-                if px not in candidate_xs:
-                    candidate_xs.append(px)
+                cache_key = (cat, target_name)
+                candidate_xs: list[int] = []
+                if cache_key in self._portrait_cache:
+                    cached_x = self._portrait_cache[cache_key]
+                    # Click a different portrait briefly first so the Map camera ALWAYS re-pans cleanly
+                    # to `target_name` instead of staying stuck on Oxyoda's initial map-open center!
+                    other_x = MAP_PORTRAIT_XS[0] if cached_x != MAP_PORTRAIT_XS[0] else MAP_PORTRAIT_XS[1]
+                    engine.backend.click(other_x, MAP_PORTRAIT_Y, post_delay=0.55)
+                    candidate_xs.append(cached_x)
+                for px in MAP_PORTRAIT_XS:
+                    if px not in candidate_xs:
+                        candidate_xs.append(px)
 
-            for px in candidate_xs:
-                # 1.15s settle lets the Map smooth-pan animation fully stop on the target before reading pins
-                engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=1.15 if px == candidate_xs[0] and cache_key in self._portrait_cache else 0.75)
-                c_frame, boxes, _ = engine.observe()
-                last_frame = c_frame
-                last_boxes = boxes
-                if self._matches_card(boxes, target_name):
-                    # If discovered on first scan (short 0.75s delay), wait an extra 0.55s for pan settle
-                    if cache_key not in self._portrait_cache:
-                        engine.backend.sleep(0.55)
-                        c_frame, boxes, _ = engine.observe()
-                        last_frame = c_frame
-                        last_boxes = boxes
-                    matched_x = px
-                    matched_cat = cat
-                    self._portrait_cache[cache_key] = px
+                for px in candidate_xs:
+                    # 1.15s settle lets the Map smooth-pan animation fully stop on the target before reading pins
+                    engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=1.15 if px == candidate_xs[0] and cache_key in self._portrait_cache else 0.75)
+                    c_frame, boxes, _ = engine.observe()
+                    last_frame = c_frame
+                    last_boxes = boxes
+                    if self._matches_card(boxes, target_name):
+                        # If discovered on first scan (short 0.75s delay), wait an extra 0.55s for pan settle
+                        if cache_key not in self._portrait_cache:
+                            engine.backend.sleep(0.55)
+                            c_frame, boxes, _ = engine.observe()
+                            last_frame = c_frame
+                            last_boxes = boxes
+                        matched_x = px
+                        matched_cat = cat
+                        self._portrait_cache[cache_key] = px
+                        break
+                if matched_x is not None:
                     break
-            if matched_x is not None:
-                break
 
         if matched_x is None:
             engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
@@ -326,9 +340,10 @@ class MapBeaconNavigator:
         target_name: str,
         *,
         category: str = "友邻",
-        max_steps: int = 18,
+        max_steps: int = 26,
         open_dialogue: bool = True,
         max_dialogue_advances: int = 6,
+        arrive_dist_m: int = 3,
     ) -> NavigationReport:
         """Walk closed-loop to `target_name` via Map GPS + Cyan Beacon + Meter-Distance feedback."""
         trace: list[dict[str, Any]] = []
@@ -377,19 +392,37 @@ class MapBeaconNavigator:
 
         dx_sign = 1.0
         dy_sign = 1.0
-        # If Map shows target is far SOUTH of player at start (`ty - py > 60`), initialize dy_sign = -1.0
-        # so off-screen clamped targets behind us walk straight South with full 2.2s strides until `N米` appears!
+        map_sign_known = False
+        # If Map shows target is far SOUTH/NORTH of player at start (`|ty - py| > 60`), initialize dy_sign
+        # so off-screen clamped targets behind us walk straight in the right hemisphere until `N米` appears!
         p0, t0 = init_loc.get("player_xy"), init_loc.get("target_xy")
         if p0 and t0 and (t0[1] - p0[1]) > 60:
             dy_sign = -1.0
+            map_sign_known = True
+        elif p0 and t0 and (p0[1] - t0[1]) > 60:
+            dy_sign = 1.0
+            map_sign_known = True
         last_move: tuple[float, float] = (0.0, dy_sign)
         prev_dist_m: int | None = None
         prev_bcn_xy: tuple[int, int] | None = None
         no_progress_streak = 0
         static_clamp_streak = 0
+        clamp_bypasses = 0
         clamp_flipped_once = False
         overshoot_level = 0
         flip_toggle = 0
+        arrived_near = False
+
+        if locked_pill is None and arrived_near:
+            return NavigationReport(
+                ok=True,
+                target=target_name,
+                phase="arrived_near_target",
+                steps=len(trace),
+                portrait_x=portrait_x,
+                final_distance_m=last_dist_m,
+                trace=trace,
+            )
 
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
@@ -418,10 +451,15 @@ class MapBeaconNavigator:
                 cur_dist_m = extract_beacon_distance_m(boxes)
                 if cur_dist_m is not None and cur_dist_m > 80:
                     cur_dist_m = None
+                if not open_dialogue and cur_dist_m is not None and cur_dist_m <= max(1, int(arrive_dist_m)):
+                    last_dist_m = cur_dist_m
+                    arrived_near = True
+                    trace.append({"step": step, "event": "arrived_near_target", "dist_m": cur_dist_m})
+                    break
                 bcn = detect_cyan_beacon(frame, None, boxes=boxes, prefer_near=prev_bcn_xy)
-                # When `dist_anchor` (`N米`) freshly locks on after an off-screen clamp flip, reset to
-                # spherical-horizon prior (+1.0, +1.0) so we home INWARD instead of walking back off-screen!
-                if bcn is not None and bcn[2] == "dist_anchor" and prev_dist_m is None and dy_sign < 0:
+                # When `dist_anchor` (`N米`) freshly locks on after an uncertain off-screen clamp flip, reset to
+                # spherical-horizon prior (+1.0, +1.0); if Map already proved target is South, keep dy_sign=-1.0!
+                if bcn is not None and bcn[2] == "dist_anchor" and prev_dist_m is None and dy_sign < 0 and not map_sign_known:
                     dy_sign = 1.0
                 step_info: dict[str, Any] = {
                     "step": step,
@@ -447,23 +485,37 @@ class MapBeaconNavigator:
                     else:
                         no_progress_streak = 0
                 elif cur_dist_m is None and bcn is not None:
-                    # Off-screen targets behind the camera clamp to bottom edge (y>=565) with no `N米` text.
-                    # Allow up to 5 full strides before flipping once (25m+ cross-island approach takes ~5 strides!).
-                    clamped_or_stuck = bcn[1] >= 565 or (
-                        prev_bcn_xy is not None and math.hypot(bcn[0] - prev_bcn_xy[0], bcn[1] - prev_bcn_xy[1]) < 45
+                    # Distinguish actively approaching/unclamping along the curved horizon (`dx>=38` or `y` dropping)
+                    # from genuinely stalled against an obstacle or wrong hemisphere.
+                    moved_px = (
+                        math.hypot(bcn[0] - prev_bcn_xy[0], bcn[1] - prev_bcn_xy[1])
+                        if prev_bcn_xy is not None
+                        else 999.0
                     )
-                    if clamped_or_stuck:
-                        static_clamp_streak += 1
-                        if static_clamp_streak == 5 and not clamp_flipped_once:
+                    unclamping = prev_bcn_xy is not None and (prev_bcn_xy[1] - bcn[1]) >= 8
+                    if bcn[1] >= 565:
+                        if unclamping or moved_px >= 38.0:
+                            static_clamp_streak = 0
+                        else:
+                            static_clamp_streak += 1
+                    else:
+                        if prev_bcn_xy is not None and moved_px < 25.0:
+                            static_clamp_streak += 1
+                        else:
+                            static_clamp_streak = 0
+                    if static_clamp_streak >= 3:
+                        if map_sign_known and clamp_bypasses < 2:
+                            no_progress_streak = 2  # detour around obstacle rather than flipping against Map hemisphere
+                            clamp_bypasses += 1
+                            static_clamp_streak = 0
+                        elif not clamp_flipped_once:
                             dy_sign *= -1.0
                             clamp_flipped_once = True
                             static_clamp_streak = 0
                             step_info["flipped_signs_on_clamp"] = [dx_sign, dy_sign]
-                        elif static_clamp_streak >= 6:
-                            no_progress_streak = 2  # trigger perpendicular obstacle bypass
+                        else:
+                            no_progress_streak = 2
                             static_clamp_streak = 0
-                    else:
-                        static_clamp_streak = 0
                 old_bcn_xy = prev_bcn_xy
                 if cur_dist_m is not None:
                     prev_dist_m = cur_dist_m
@@ -534,6 +586,17 @@ class MapBeaconNavigator:
                 trace.append(step_info)
                 engine.backend.sleep(0.32)
                 frame, boxes, obs = engine.observe()
+
+        if locked_pill is None and arrived_near:
+            return NavigationReport(
+                ok=True,
+                target=target_name,
+                phase="arrived_near_target",
+                steps=len(trace),
+                portrait_x=portrait_x,
+                final_distance_m=last_dist_m,
+                trace=trace,
+            )
 
         if locked_pill is None:
             return NavigationReport(

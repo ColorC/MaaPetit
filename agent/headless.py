@@ -1015,7 +1015,8 @@ def cmd_run_facility(args) -> int:
         elif args.facility == "navigate":
             target = (getattr(args, "target", "") or "格连").strip()
             cat = (getattr(args, "category", "") or "友邻").strip()
-            out = MapBeaconNavigator().walk_to_target(engine, target, category=cat).to_dict()
+            open_dlg = "#" not in target
+            out = MapBeaconNavigator().walk_to_target(engine, target, category=cat, open_dialogue=open_dlg).to_dict()
         elif args.facility == "talk":
             target = (getattr(args, "target", "") or "莫白").strip()
             prefs = ("旅行", "星海", "准备", "生态", "烹饪", "料理", "友邻", "亲密", "定居", "种植", "水稻", "聊聊", "聊")
