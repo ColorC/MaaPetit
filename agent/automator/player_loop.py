@@ -288,10 +288,22 @@ class AutonomousPlayerAgent:
             }
 
         chosen: list[str] = []
-        avoid_shop_menus = ("房屋服务", "买东西", "卖东西", "商店")
+        avoid_shop_menus = ("房屋服务", "买东西", "卖东西", "买点什么", "卖点什么", "商店", "收购家具")
         prev_roi = None
         stale_taps = 0
         pill_slot_clicks: dict[tuple[int, int], int] = {}
+
+        def _is_yellow_quest_pill(img, box_item) -> bool:
+            if img is None or getattr(img, "ndim", 0) != 3 or box_item.box == (0, 0, 0, 0):
+                return False
+            x0, y0 = max(0, box_item.x - 16), max(0, box_item.y - 8)
+            x1, y1 = min(img.shape[1], box_item.x + box_item.w + 40), min(img.shape[0], box_item.y + box_item.h + 8)
+            patch = img[y0:y1, x0:x1]
+            if patch.size == 0:
+                return False
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            yellow_mask = (hsv[:, :, 0] >= 14) & (hsv[:, :, 0] <= 34) & (hsv[:, :, 1] >= 80) & (hsv[:, :, 2] >= 170)
+            return float(np.mean(yellow_mask)) >= 0.25
 
         for step in range(max(1, int(max_dialogue_steps))):
             frame, boxes, obs = engine.observe()
@@ -314,11 +326,16 @@ class AutonomousPlayerAgent:
 
             pills = detect_dialogue_choice_pills(frame, boxes)
             if pills:
-                quest_pills = [
+                # 1. Always prioritize live golden-yellow quest choice pills (unclicked rows first!)
+                yellow_pills = [
+                    p for p in pills
+                    if _is_yellow_quest_pill(frame, p) and pill_slot_clicks.get((0, p.center[1] // 48), 0) < 2
+                ]
+                quest_pills = yellow_pills or [
                     p for p in pills
                     if not any(m in p.text for m in avoid_shop_menus if not any(m[:2] in pk for pk in prefer_keywords))
                 ] or pills
-                picked = self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords)
+                picked = (yellow_pills[0] if yellow_pills else self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords))
                 if picked is None:
                     safe = [
                         p
@@ -335,14 +352,14 @@ class AutonomousPlayerAgent:
                         engine.backend.click(*picked.center, post_delay=1.1)
                         stale_taps = 0
                         continue
-                else:
-                    exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来", "下次再商量"))), None)
-                    if exit_opt is not None:
-                        slot_key = (0, exit_opt.center[1] // 48)
-                        if pill_slot_clicks.get(slot_key, 0) < 2:
-                            pill_slot_clicks[slot_key] = pill_slot_clicks.get(slot_key, 0) + 1
-                            engine.backend.click(*exit_opt.center, post_delay=1.0)
-                            break
+                exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来", "下次再商量", "晚点再聊", "晚点"))), None)
+                if exit_opt is not None:
+                    slot_key = (0, exit_opt.center[1] // 48)
+                    if pill_slot_clicks.get(slot_key, 0) < 2:
+                        pill_slot_clicks[slot_key] = pill_slot_clicks.get(slot_key, 0) + 1
+                        engine.backend.click(*exit_opt.center, post_delay=1.0)
+                        stale_taps = 0
+                        continue
 
             if diff_val < 0.8:
                 stale_taps += 1
