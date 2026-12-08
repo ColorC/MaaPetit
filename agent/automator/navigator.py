@@ -252,17 +252,29 @@ class MapBeaconNavigator:
             cache_key = (cat, target_name)
             candidate_xs: list[int] = []
             if cache_key in self._portrait_cache:
-                candidate_xs.append(self._portrait_cache[cache_key])
+                cached_x = self._portrait_cache[cache_key]
+                # Click a different portrait briefly first so the Map camera ALWAYS re-pans cleanly
+                # to `target_name` instead of staying stuck on Oxyoda's initial map-open center!
+                other_x = MAP_PORTRAIT_XS[0] if cached_x != MAP_PORTRAIT_XS[0] else MAP_PORTRAIT_XS[1]
+                engine.backend.click(other_x, MAP_PORTRAIT_Y, post_delay=0.55)
+                candidate_xs.append(cached_x)
             for px in MAP_PORTRAIT_XS:
                 if px not in candidate_xs:
                     candidate_xs.append(px)
 
             for px in candidate_xs:
-                engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=0.6)
+                # 1.15s settle lets the Map smooth-pan animation fully stop on the target before reading pins
+                engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=1.15 if px == candidate_xs[0] and cache_key in self._portrait_cache else 0.75)
                 c_frame, boxes, _ = engine.observe()
                 last_frame = c_frame
                 last_boxes = boxes
                 if self._matches_card(boxes, target_name):
+                    # If discovered on first scan (short 0.75s delay), wait an extra 0.55s for pan settle
+                    if cache_key not in self._portrait_cache:
+                        engine.backend.sleep(0.55)
+                        c_frame, boxes, _ = engine.observe()
+                        last_frame = c_frame
+                        last_boxes = boxes
                     matched_x = px
                     matched_cat = cat
                     self._portrait_cache[cache_key] = px
@@ -337,69 +349,28 @@ class MapBeaconNavigator:
         detour_sign = 1
         locked_pill: OCRBox | None = existing[0] if existing else None
 
-        # Stage 1: Calibrated Pure-Black Map GPS approach.
-        # Empirical 165px floating-joystick physics (R^2=0.998 across 6 live measurements):
-        #   0.49s -> 4px, 0.51s -> 9px, 0.87s -> 250px, 0.96s -> 300px
-        #   => dist_map = max(0, dur - 0.48) * 620.0
-        startup_dead_s = 0.48
-        cruise_px_per_sec = 620.0
-        if locked_pill is None and init_loc.get("player_xy") and init_loc.get("target_xy"):
-            pxy, txy = init_loc["player_xy"], init_loc["target_xy"]
-            prev_pxy: list[int] | None = None
-            for gps_leg in range(1, 9):
-                dist_map = math.hypot(txy[0] - pxy[0], txy[1] - pxy[1])
-                if dist_map <= 18.0:
-                    break
-                mdx = txy[0] - pxy[0]
-                mdy = -(txy[1] - pxy[1])
-                if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 16.0:
-                    # Wide perpendicular bypass to clear buildings / campsite tents / ponds
-                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=0.82)
-                    engine.backend.move_3d(mdx, mdy, duration_s=0.68)
-                    detour_sign *= -1
-                    trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": "gps_detour"})
-                else:
-                    dur = max(0.54, min(1.85, startup_dead_s + (dist_map / cruise_px_per_sec) * 0.92))
-                    engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                    trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": f"gps_walk({mdx},{mdy},dur={dur:.2f})"})
-                engine.backend.sleep(0.35)
-                frame, boxes, obs = engine.observe()
-                hit = next((p for p in detect_dark_interact_pills(frame, boxes) if target_name in p.text), None)
-                if hit is not None:
-                    locked_pill = hit
-                    trace.append({"gps_leg": gps_leg, "event": "locked_interact", "text": hit.text})
-                    break
-                prev_pxy = pxy
-                re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                if re_loc.get("ok") and re_loc.get("player_xy") and re_loc.get("target_xy"):
-                    pxy, txy = re_loc["player_xy"], re_loc["target_xy"]
-                else:
-                    break
+        # Calibrated Spherical-Planet Map-GPS + Live Meter-Distance Closed-Loop Navigation (V4):
+        # Why NOT use `-(bcn.y - 385)` for N/S? Because 《星布谷地》 renders on a tiny curved spherical
+        # planet: targets 6..16m NORTH roll downward below screen center (`y=450..568`) and rise toward
+        # `y=386` as you approach! Meanwhile:
+        #   - 2D Map heading `(txy - pxy)` gives exact N/S/E/W direction (`+Y` = North, `+X` = East)
+        #   - Live `bcn.x - 640` gives exact horizontal (E/W) fine centering
+        #   - Live `dist_m` (`16m -> 11m -> 6m -> 3m -> 0m`) gives exact scalar progress feedback
+        #   - Calibrated 165px floating-joystick speed: ~2.0 m/s (~25 map_px/s) after ~0.35s startup.
+        heading_x, heading_y = 0.0, 1.0
+        pxy_cur = init_loc.get("player_xy")
+        txy_cur = init_loc.get("target_xy")
+        if pxy_cur and txy_cur:
+            heading_x = float(txy_cur[0] - pxy_cur[0])
+            heading_y = float(-(txy_cur[1] - pxy_cur[1]))
 
-        # Stage 2: Close-range Arrival Convergence (clean single-shot `N米` homing + expanding 3D spiral sweep).
-        # Never chases smeared multi-frame ghost text (`122米`/`212米`); sweeps the ~12m x 12m arrival zone
-        # systematically around campfires/tables/fences until the dark `[Target]` interact pill locks!
+        prev_dist_m: int | None = None
+        if last_dist_m is not None and last_dist_m <= 80:
+            prev_dist_m = last_dist_m
+        no_progress_streak = 0
+        steps_since_map = 0
+
         if locked_pill is None:
-            spiral_dirs: tuple[tuple[float, float], ...] = (
-                (0.0, 1.0),
-                (1.0, 0.0),
-                (0.0, -1.0),
-                (0.0, -1.0),
-                (-1.0, 0.0),
-                (-1.0, 0.0),
-                (0.0, 1.0),
-                (0.0, 1.0),
-                (0.0, 1.0),
-                (1.0, 0.0),
-                (1.0, 0.0),
-                (1.0, 0.0),
-                (0.0, -1.0),
-                (0.0, -1.0),
-                (0.0, -1.0),
-                (0.0, -1.0),
-            )
-            spiral_idx = 0
-            clean_frame_fresh = True
             for step in range(1, max(1, int(max_steps)) + 1):
                 if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
                     nav_fix = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
@@ -413,66 +384,90 @@ class MapBeaconNavigator:
                     trace.append({"step": step, "event": "locked_interact", "text": hit.text, "box": list(hit.box)})
                     break
 
+                # Periodically refresh pure-black Map canvas (wipes ghost smears AND updates exact 2D heading!)
+                if steps_since_map >= 2 or (pxy_cur is None and steps_since_map >= 1):
+                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+                    pxy_cur = re_loc.get("player_xy")
+                    txy_cur = re_loc.get("target_xy")
+                    if pxy_cur and txy_cur:
+                        hdx = float(txy_cur[0] - pxy_cur[0])
+                        hdy = float(-(txy_cur[1] - pxy_cur[1]))
+                        if math.hypot(hdx, hdy) >= 12.0:
+                            heading_x, heading_y = hdx, hdy
+                    steps_since_map = 0
+                    frame, boxes, obs = engine.observe()
+                    pills = detect_dark_interact_pills(frame, boxes)
+                    hit = next((p for p in pills if target_name in p.text), None)
+                    if hit is not None:
+                        locked_pill = hit
+                        trace.append({"step": step, "event": "locked_interact_after_wipe", "text": hit.text, "box": list(hit.box)})
+                        break
+
                 cur_dist_m = extract_beacon_distance_m(boxes)
-                # Ignore impossible planet-wide OCR smear artifacts (> 80m)
                 if cur_dist_m is not None and cur_dist_m > 80:
                     cur_dist_m = None
-                bcn = detect_cyan_beacon(frame, None, boxes=boxes) if clean_frame_fresh else None
+                bcn = detect_cyan_beacon(frame, None, boxes=boxes)
                 step_info: dict[str, Any] = {
                     "step": step,
                     "beacon": list(bcn) if bcn else None,
                     "dist_m": cur_dist_m,
+                    "heading": [round(heading_x, 1), round(heading_y, 1)],
                 }
 
-                # If we just came off a clean pure-black Map frame and see a genuine single `N米` beacon (<= 35m),
-                # take ONE clean homing step directly toward it before sweeping the spiral!
-                if clean_frame_fresh and bcn is not None and bcn[2] == "dist_anchor" and cur_dist_m is not None and cur_dist_m <= 35:
-                    dx = bcn[0] - 640
-                    dy = -(bcn[1] - 385)
-                    dur = max(0.55, min(0.85, startup_dead_s + cur_dist_m * 0.022))
-                    engine.backend.move_3d(dx, dy, duration_s=dur)
-                    clean_frame_fresh = False
-                    step_info["action"] = f"clean_homing({dx},{dy},m={cur_dist_m},dur={dur:.2f})"
-                elif spiral_idx < len(spiral_dirs):
-                    sdx, sdy = spiral_dirs[spiral_idx]
-                    spiral_idx += 1
-                    # Every 6 spiral steps, refresh exact pure-black Map GPS in case target is still > 35 map_px away
-                    if spiral_idx % 6 == 0:
-                        re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                        pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
-                        clean_frame_fresh = True
-                        if pxy and txy and math.hypot(txy[0] - pxy[0], txy[1] - pxy[1]) > 35.0:
-                            mdx = txy[0] - pxy[0]
-                            mdy = -(txy[1] - pxy[1])
-                            d_map = math.hypot(mdx, mdy)
-                            dur = max(0.54, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.92))
-                            engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                            step_info["action"] = f"reanchor_gps({mdx},{mdy},d={d_map:.1f},dur={dur:.2f})"
-                            step_info["map_refresh"] = {"player_xy": pxy, "target_xy": txy}
-                            spiral_idx = 0
-                        else:
-                            engine.backend.move_3d(sdx, sdy, duration_s=0.60)
-                            step_info["action"] = f"spiral_after_wipe({sdx},{sdy})"
+                # Scalar meter-distance gradient check
+                if cur_dist_m is not None and prev_dist_m is not None:
+                    if cur_dist_m > prev_dist_m + 1:
+                        # Distance increased -> overshot or heading inverted! Re-query Map or flip heading.
+                        heading_x, heading_y = -heading_x, -heading_y
+                        no_progress_streak = 0
+                        step_info["heading_flipped"] = True
+                    elif cur_dist_m >= prev_dist_m:
+                        no_progress_streak += 1
                     else:
-                        engine.backend.move_3d(sdx, sdy, duration_s=0.60)
-                        clean_frame_fresh = False
-                        step_info["action"] = f"spiral({sdx},{sdy},idx={spiral_idx})"
+                        no_progress_streak = 0
+                if cur_dist_m is not None:
+                    prev_dist_m = cur_dist_m
+                    last_dist_m = cur_dist_m
+
+                hmag = math.hypot(heading_x, heading_y)
+                if hmag < 1e-3:
+                    heading_x, heading_y, hmag = 0.0, 1.0, 1.0
+                ux, uy = heading_x / hmag, heading_y / hmag
+
+                if no_progress_streak >= 2:
+                    # Physical obstacle (campfire/tent/fence) -> perpendicular bypass + forward!
+                    engine.backend.move_3d(-uy * detour_sign, ux * detour_sign, duration_s=1.4)
+                    engine.backend.move_3d(ux, uy, duration_s=1.0)
+                    detour_sign *= -1
+                    no_progress_streak = 0
+                    steps_since_map = 2  # force fresh Map heading next step
+                    step_info["action"] = f"obstacle_bypass(sign={-detour_sign})"
                 else:
-                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                    pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
-                    clean_frame_fresh = True
-                    spiral_idx = 0
-                    if pxy and txy:
-                        mdx = txy[0] - pxy[0]
-                        mdy = -(txy[1] - pxy[1])
-                        dur = max(0.54, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.92))
-                        engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                        step_info["action"] = f"reanchor_gps({mdx},{mdy},dur={dur:.2f})"
+                    # Blend exact 2D Map heading with fine horizontal (E/W) centering from live `bcn.x`
+                    move_x, move_y = ux, uy
+                    if bcn is not None and bcn[2] == "dist_anchor":
+                        x_err = max(-1.0, min(1.0, (bcn[0] - 640.0) / 260.0))
+                        move_x = 0.55 * ux + 0.45 * x_err if abs(uy) >= 0.4 else ux
+
+                    if cur_dist_m is not None:
+                        if cur_dist_m >= 10:
+                            dur = min(2.4, 0.40 + cur_dist_m * 0.16)
+                        elif cur_dist_m >= 5:
+                            dur = 1.15
+                        elif cur_dist_m >= 3:
+                            dur = 0.80
+                        else:
+                            dur = 0.58
                     else:
-                        step_info["action"] = "reanchor_wipe"
+                        d_map = math.hypot(txy_cur[0] - pxy_cur[0], txy_cur[1] - pxy_cur[1]) if (pxy_cur and txy_cur) else 80.0
+                        dur = max(0.75, min(2.4, 0.40 + d_map / 95.0))
+
+                    engine.backend.move_3d(move_x, move_y, duration_s=dur)
+                    steps_since_map += 1
+                    step_info["action"] = f"glide({move_x:.2f},{move_y:.2f},m={cur_dist_m},dur={dur:.2f})"
 
                 trace.append(step_info)
-                engine.backend.sleep(0.28)
+                engine.backend.sleep(0.32)
                 frame, boxes, obs = engine.observe()
 
         if locked_pill is None:
