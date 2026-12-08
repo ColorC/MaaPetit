@@ -1,15 +1,13 @@
-"""Zero-human-eye 3D NPC & facility navigation via Map OCR + Cyan Beacon visual servoing.
+"""Zero-human-eye 3D NPC & facility navigation via Map OCR + Cyan Beacon visual servoing (V2).
 
-Designed for 100% unattended zero-steal ADB automation on 《星布谷地》:
-1. Opens Map (`地图`), dynamically scans bottom portrait/facility strips by OCR until the
-   right-hand detail card matches `target_name` (no brittle hardcoded portrait indices!).
-2. Activates the in-game `寻找` tracker so the engine projects a bright cyan 3D waypoint beacon
-   on-screen, and records exact `(Oxyoda, Target)` 2D map pin coordinates.
-3. Drives the fixed virtual joystick using **Frame-Diff + Cyan HSV visual servoing** (immune
-   to Android 12 ghost-buffer trails!), auto-sidesteps obstacles, re-polls Map GPS if beacon is
-   occluded, and locks onto the dark charcoal `[target_name]` interact pill via OCR + CV.
-4. Optionally taps the interact pill and advances plain NPC dialogue lines until either
-   right-side dialogue choice pills appear or the conversation finishes.
+Upgrades over V1:
+- Connected-component compact-blob filtering on the bright cyan 3D waypoint beacon (ignores
+  wide background smears / accumulated trails!).
+- Live meter-distance telemetry (`extract_beacon_distance_m`: `18米 -> 9米 -> 3米 -> 0米`)
+  for instant obstacle / progress detection!
+- Periodic clean black-canvas wipe via `地图` (`MAP_OVERLAY`) whenever beacon trails or
+  obstacles stall progress, simultaneously refreshing exact 2D `(Oxyoda -> Target)` GPS pins!
+- Full support for `友邻`, `设施` (Eco House / Gelian Shop / Crafting / Luca Tree), and `房屋` tabs.
 """
 from __future__ import annotations
 
@@ -26,6 +24,7 @@ from .states import (
     OCRBox,
     detect_dark_interact_pills,
     detect_dialogue_choice_pills,
+    extract_beacon_distance_m,
 )
 
 # Calibrated 1280x720 Map UI anchors
@@ -38,7 +37,7 @@ MAP_PORTRAIT_XS: tuple[int, ...] = (114, 240, 362, 480, 592, 712, 830)
 MAP_PORTRAIT_Y = 612
 MAP_FIND_BTN = (1110, 498)
 MAP_CARD_ROI = (960, 340, 300, 145)
-BEACON_ROI = (200, 95, 1190, 620)
+BEACON_ROI = (180, 95, 1185, 620)
 
 
 @dataclass
@@ -48,6 +47,7 @@ class NavigationReport:
     phase: str  # "reached_dialogue" | "reached_interact" | "target_not_found_on_map" | "max_steps_exceeded" | "nav_failed"
     steps: int = 0
     portrait_x: int | None = None
+    final_distance_m: int | None = None
     interact_box: tuple[int, int, int, int] | None = None
     dialogue_choices: list[str] = field(default_factory=list)
     trace: list[dict[str, Any]] = field(default_factory=list)
@@ -56,13 +56,36 @@ class NavigationReport:
         return asdict(self)
 
 
+def _best_compact_blob(mask: np.ndarray, x0: int, y0: int) -> tuple[int, int] | None:
+    """Pick the most circular compact cyan blob (filters out long accumulated ghost trails)."""
+    n_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    best_score = -1.0
+    best_pt: tuple[int, int] | None = None
+    for idx in range(1, n_labels):
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if area < 28 or area > 4500 or bw < 6 or bh < 6:
+            continue
+        aspect = max(bw, bh) / max(1, min(bw, bh))
+        if aspect > 3.2:
+            continue
+        # Prefer compact, moderately sized circle (~120..1200 px^2)
+        fill = area / max(1, bw * bh)
+        score = fill * (1.0 / aspect) * min(area, 1000)
+        if score > best_score:
+            best_score = score
+            best_pt = (int(round(centroids[idx][0])) + x0, int(round(centroids[idx][1])) + y0)
+    return best_pt
+
+
 def detect_cyan_beacon(
     frame: np.ndarray | None,
     prev_frame: np.ndarray | None = None,
     *,
     roi: tuple[int, int, int, int] = BEACON_ROI,
 ) -> tuple[int, int, str] | None:
-    """Locate the live 3D cyan waypoint beacon `(x, y, mode)` using HSV + optional frame diff."""
+    """Locate the live 3D cyan waypoint beacon `(x, y, mode)` using HSV + frame-diff + blob filter."""
     if frame is None or frame.ndim != 3:
         return None
     x0, y0, x1, y1 = roi
@@ -79,10 +102,16 @@ def detect_cyan_beacon(
         diff = cv2.absdiff(patch, prev_frame[y0:y1, x0:x1])
         moved = (diff.max(axis=2) > 22).astype(np.uint8) * 255
         fresh = cv2.bitwise_and(cyan, moved)
+        pt = _best_compact_blob(fresh, x0, y0)
+        if pt is not None:
+            return (pt[0], pt[1], "fresh")
         if cv2.countNonZero(fresh) >= 30:
             ys, xs = np.where(fresh > 0)
             return (int(xs.mean()) + x0, int(ys.mean()) + y0, "fresh")
 
+    pt = _best_compact_blob(cyan, x0, y0)
+    if pt is not None:
+        return (pt[0], pt[1], "static")
     if cv2.countNonZero(cyan) >= 35:
         ys, xs = np.where(cyan > 0)
         return (int(xs.mean()) + x0, int(ys.mean()) + y0, "static")
@@ -118,9 +147,41 @@ class MapBeaconNavigator:
     def _matches_card(self, boxes: Sequence[OCRBox], target_name: str) -> bool:
         for b in boxes:
             if target_name in b.text:
-                if b.box == (0, 0, 0, 0) or b.in_roi(MAP_CARD_ROI) or (b.y < 460 and b.x < 950):
+                if b.box == (0, 0, 0, 0) or b.in_roi(MAP_CARD_ROI) or (60 <= b.y < 460 and b.x < 950):
                     return True
         return False
+
+    def scan_map_category(
+        self,
+        engine: StateMachineEngine,
+        category: str = "设施",
+    ) -> list[dict[str, Any]]:
+        """Enumerate all icons under a Map tab (`友邻` / `设施` / `房屋`) via OCR."""
+        nav = engine.navigate_to(GameState.MAP_OVERLAY, max_steps=6)
+        if not nav.ok:
+            return []
+        tab_pt = MAP_CATEGORY_TABS.get(category)
+        if tab_pt is not None:
+            engine.backend.click(*tab_pt, post_delay=0.75)
+
+        items: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for px in MAP_PORTRAIT_XS:
+            engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=0.6)
+            _, boxes, _ = engine.observe()
+            card_texts = [
+                b.text.strip()
+                for b in boxes
+                if (b.box == (0, 0, 0, 0) or b.in_roi(MAP_CARD_ROI))
+                and b.text.strip() not in ("寻找", "取消寻找", "每日闲聊", "每日送礼", "区域负荷显示")
+                and len(b.text.strip()) >= 2
+            ]
+            label = card_texts[0] if card_texts else ""
+            if label and label not in seen_names:
+                seen_names.add(label)
+                items.append({"category": category, "portrait_x": px, "name": label, "card_texts": card_texts})
+        engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
+        return items
 
     def locate_and_track_on_map(
         self,
@@ -129,32 +190,39 @@ class MapBeaconNavigator:
         *,
         category: str = "友邻",
     ) -> dict[str, Any]:
-        """Open Map, dynamically locate `target_name` via OCR, click `寻找`, and return to HUD."""
+        """Open Map (also wiping ghost canvas black!), locate `target_name`, click `寻找`, return to HUD."""
         nav = engine.navigate_to(GameState.MAP_OVERLAY, max_steps=6)
         if not nav.ok:
             return {"ok": False, "reason": f"cannot_open_map:{nav.reason}"}
 
-        tab_pt = MAP_CATEGORY_TABS.get(category)
-        if tab_pt is not None:
-            engine.backend.click(*tab_pt, post_delay=0.75)
-
-        cache_key = (category, target_name)
-        candidate_xs: list[int] = []
-        if cache_key in self._portrait_cache:
-            candidate_xs.append(self._portrait_cache[cache_key])
-        for px in MAP_PORTRAIT_XS:
-            if px not in candidate_xs:
-                candidate_xs.append(px)
-
+        categories_to_try = [category] + [c for c in ("友邻", "设施", "房屋") if c != category]
         matched_x: int | None = None
+        matched_cat = category
         last_boxes: list[OCRBox] = []
-        for px in candidate_xs:
-            engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=0.65)
-            _, boxes, _ = engine.observe()
-            last_boxes = boxes
-            if self._matches_card(boxes, target_name):
-                matched_x = px
-                self._portrait_cache[cache_key] = px
+
+        for cat in categories_to_try:
+            tab_pt = MAP_CATEGORY_TABS.get(cat)
+            if tab_pt is not None:
+                engine.backend.click(*tab_pt, post_delay=0.7)
+
+            cache_key = (cat, target_name)
+            candidate_xs: list[int] = []
+            if cache_key in self._portrait_cache:
+                candidate_xs.append(self._portrait_cache[cache_key])
+            for px in MAP_PORTRAIT_XS:
+                if px not in candidate_xs:
+                    candidate_xs.append(px)
+
+            for px in candidate_xs:
+                engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=0.6)
+                _, boxes, _ = engine.observe()
+                last_boxes = boxes
+                if self._matches_card(boxes, target_name):
+                    matched_x = px
+                    matched_cat = cat
+                    self._portrait_cache[cache_key] = px
+                    break
+            if matched_x is not None:
                 break
 
         if matched_x is None:
@@ -163,21 +231,20 @@ class MapBeaconNavigator:
 
         player_xy, target_xy = extract_map_pins(last_boxes, target_name)
 
-        # Click "寻找" button if not already tracking ("取消寻找")
         find_box = next(
             (b for b in last_boxes if b.text.strip() == "寻找" and (b.box == (0, 0, 0, 0) or b.x >= 950)),
             None,
         )
         already_tracking = any("取消寻找" in b.text for b in last_boxes)
         if find_box is not None and not already_tracking:
-            engine.backend.click(*find_box.center, post_delay=1.1)
+            engine.backend.click(*find_box.center, post_delay=1.0)
         elif not already_tracking:
-            engine.backend.click(*MAP_FIND_BTN, post_delay=1.1)
+            engine.backend.click(*MAP_FIND_BTN, post_delay=1.0)
 
-        # Return cleanly to overworld HUD
         engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
         return {
             "ok": True,
+            "category": matched_cat,
             "portrait_x": matched_x,
             "player_xy": list(player_xy) if player_xy else None,
             "target_xy": list(target_xy) if target_xy else None,
@@ -190,14 +257,13 @@ class MapBeaconNavigator:
         target_name: str,
         *,
         category: str = "友邻",
-        max_steps: int = 20,
+        max_steps: int = 18,
         open_dialogue: bool = True,
         max_dialogue_advances: int = 6,
     ) -> NavigationReport:
-        """Walk closed-loop to `target_name` via Map + Cyan Beacon servoing until interactable."""
+        """Walk closed-loop to `target_name` via Map GPS + Cyan Beacon + Meter-Distance feedback."""
         trace: list[dict[str, Any]] = []
 
-        # Fast-path: check if target interact pill is ALREADY in front of us on HUD!
         frame, boxes, obs = engine.observe()
         if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
             nav_home = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=5)
@@ -214,17 +280,18 @@ class MapBeaconNavigator:
             if not init_loc.get("ok"):
                 return NavigationReport(False, target_name, "target_not_found_on_map", trace=trace)
             portrait_x = init_loc.get("portrait_x")
-            # Ensure we are genuinely back on HUD before moving joystick
+            category = init_loc.get("category", category)
             engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
             frame, boxes, obs = engine.observe()
 
         prev_frame: np.ndarray | None = None
         last_beacon: tuple[int, int] | None = None
+        last_dist_m: int | None = extract_beacon_distance_m(boxes)
         stall_count = 0
         detour_sign = 1
         locked_pill: OCRBox | None = existing[0] if existing else None
 
-        # Stage 1: Long-range Map GPS approach when target is far away (> 65 map_px)
+        # Stage 1: Long-range Map GPS approach when target is far (> 65 map_px)
         if locked_pill is None and init_loc.get("player_xy") and init_loc.get("target_xy"):
             pxy, txy = init_loc["player_xy"], init_loc["target_xy"]
             prev_pxy: list[int] | None = None
@@ -235,7 +302,6 @@ class MapBeaconNavigator:
                 mdx = txy[0] - pxy[0]
                 mdy = -(txy[1] - pxy[1])
                 if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 8.0:
-                    # Detour around building/river
                     engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.8)
                     detour_sign *= -1
                     trace.append({"gps_leg": gps_leg, "action": "gps_detour"})
@@ -257,7 +323,7 @@ class MapBeaconNavigator:
                 else:
                     break
 
-        # Stage 2: Close-range Cyan 3D Beacon visual servoing
+        # Stage 2: Close-range Cyan 3D Beacon + Meter-Distance visual servoing
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
                 if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
@@ -270,32 +336,60 @@ class MapBeaconNavigator:
                     trace.append({"step": step, "event": "locked_interact", "text": hit.text, "box": list(hit.box)})
                     break
 
+                cur_dist_m = extract_beacon_distance_m(boxes)
                 bcn = detect_cyan_beacon(frame, prev_frame)
-                step_info: dict[str, Any] = {"step": step, "beacon": list(bcn) if bcn else None}
+                step_info: dict[str, Any] = {
+                    "step": step,
+                    "beacon": list(bcn) if bcn else None,
+                    "dist_m": cur_dist_m,
+                }
 
+                # Check real progress via meter readout OR beacon motion
+                stalled_by_meters = (
+                    cur_dist_m is not None
+                    and last_dist_m is not None
+                    and cur_dist_m >= last_dist_m
+                )
+                stalled_by_px = (
+                    bcn is not None
+                    and last_beacon is not None
+                    and math.hypot(bcn[0] - last_beacon[0], bcn[1] - last_beacon[1]) < 12
+                )
+                if stalled_by_meters or stalled_by_px:
+                    stall_count += 1
+                else:
+                    stall_count = 0
+                if cur_dist_m is not None:
+                    last_dist_m = cur_dist_m
                 if bcn is not None:
+                    last_beacon = (bcn[0], bcn[1])
+
+                if stall_count >= 2:
+                    # Detour wide 90 degrees + forward, then wipe black canvas via Map to refresh exact GPS!
+                    dx_base = (bcn[0] - 640) if bcn else 1.0
+                    dy_base = (-(bcn[1] - 385)) if bcn else 0.0
+                    engine.backend.move_3d(-dy_base * detour_sign, dx_base * detour_sign, duration_s=1.8)
+                    engine.backend.move_3d(dx_base, dy_base, duration_s=1.1)
+                    detour_sign *= -1
+                    stall_count = 0
+                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+                    step_info["action"] = "wide_detour_and_map_refresh"
+                    step_info["map_refresh"] = {
+                        "player_xy": re_loc.get("player_xy"),
+                        "target_xy": re_loc.get("target_xy"),
+                    }
+                    prev_frame = None
+                elif bcn is not None:
                     bx, by, _mode = bcn
                     dx = bx - 640
-                    dy = -(by - 385)  # screen Y down -> negative joystick Y
-                    if last_beacon is not None and math.hypot(bx - last_beacon[0], by - last_beacon[1]) < 12:
-                        stall_count += 1
-                    else:
-                        stall_count = 0
-                    last_beacon = (bx, by)
-
-                    if stall_count >= 2:
-                        # Wide alternating 90-degree detour around obstacle
-                        engine.backend.move_3d(-dy * detour_sign, dx * detour_sign, duration_s=1.6)
-                        detour_sign *= -1
-                        step_info["action"] = "wide_sidestep_obstacle"
-                        stall_count = 0
-                    else:
-                        dist = math.hypot(dx, dy)
-                        dur = max(0.38, min(1.15, dist / 330.0))
-                        engine.backend.move_3d(dx, dy, duration_s=dur)
-                        step_info["action"] = f"servo({dx},{dy},dur={dur:.2f})"
+                    dy = -(by - 385)
+                    dist = math.hypot(dx, dy)
+                    dur = max(0.35, min(1.15, dist / 330.0))
+                    if cur_dist_m is not None and cur_dist_m <= 5:
+                        dur = min(dur, 0.45)
+                    engine.backend.move_3d(dx, dy, duration_s=dur)
+                    step_info["action"] = f"servo({dx},{dy},dur={dur:.2f})"
                 else:
-                    # Beacon missing -> re-read Map GPS vector once
                     loc = self.locate_and_track_on_map(engine, target_name, category=category)
                     pxy, txy = loc.get("player_xy"), loc.get("target_xy")
                     if pxy and txy:
@@ -307,10 +401,11 @@ class MapBeaconNavigator:
                     else:
                         engine.backend.move_3d(0.7, 0.7, duration_s=0.5)
                         step_info["action"] = "probe_ne"
+                    prev_frame = None
 
                 trace.append(step_info)
                 engine.backend.sleep(0.30)
-                prev_frame = frame
+                prev_frame = frame if step_info["action"].startswith("servo") else None
                 frame, boxes, obs = engine.observe()
 
         if locked_pill is None:
@@ -320,6 +415,7 @@ class MapBeaconNavigator:
                 phase="max_steps_exceeded",
                 steps=len(trace),
                 portrait_x=portrait_x,
+                final_distance_m=last_dist_m,
                 trace=trace,
             )
 
@@ -330,11 +426,11 @@ class MapBeaconNavigator:
                 phase="reached_interact",
                 steps=len(trace),
                 portrait_x=portrait_x,
+                final_distance_m=last_dist_m,
                 interact_box=locked_pill.box,
                 trace=trace,
             )
 
-        # Tap the interact pill and advance plain dialogue until right-side choice pills appear
         engine.backend.click(*locked_pill.center, post_delay=1.4)
         choices_found: list[str] = []
         for adv in range(max(1, int(max_dialogue_advances))):
@@ -358,6 +454,7 @@ class MapBeaconNavigator:
             phase="reached_dialogue",
             steps=len(trace),
             portrait_x=portrait_x,
+            final_distance_m=last_dist_m,
             interact_box=locked_pill.box,
             dialogue_choices=choices_found,
             trace=trace,

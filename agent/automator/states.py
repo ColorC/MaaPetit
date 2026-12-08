@@ -175,6 +175,7 @@ _PROGRESS_RE = re.compile(r"[（(]+\s*(\d+)\s*/\s*(\d+)\s*[）)]*")
 _PING_RE = re.compile(r"(\d{1,4})\s*ms", re.IGNORECASE)
 _UID_RE = re.compile(r"(?:UID[:：\s]*)?(\d{8,11})")
 _CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}$")
+_DISTANCE_M_RE = re.compile(r"(\d{1,3})\s*米")
 
 EXIT_KEYWORDS = ("退出游戏", "返回登录", "确定退出", "离开游戏")
 REWARD_KEYWORDS = (
@@ -277,6 +278,19 @@ def _extract_quest_hud(boxes: Sequence[OCRBox]) -> QuestHudInfo | None:
     if len(texts) >= 2:
         return QuestHudInfo(title=texts[0], objective=texts[1])
     return QuestHudInfo(title=texts[0])
+
+
+def extract_beacon_distance_m(boxes: Sequence[OCRBox]) -> int | None:
+    """Extract live 3D waypoint distance in meters (`5米`, `18米`) printed beneath the cyan beacon."""
+    vals: list[int] = []
+    for b in boxes:
+        if b.box != (0, 0, 0, 0) and not b.in_roi((180, 95, 1020, 560)):
+            continue
+        for m in _DISTANCE_M_RE.finditer(b.text):
+            v = int(m.group(1))
+            if 0 <= v <= 500:
+                vals.append(v)
+    return min(vals) if vals else None
 
 
 def detect_dark_interact_pills(
@@ -467,6 +481,9 @@ class ScreenClassifier:
                 "用户协议和隐私政策提示",
                 "手机号注册/登录",
                 "账号密码",
+                "断开连接",
+                "重新连接",
+                "连接已断开",
             )
         ):
             return WorldObservation(
@@ -823,7 +840,9 @@ class ScreenClassifier:
             b for b in boxes
             if b.box != (0, 0, 0, 0) and b.in_roi(DIALOGUE_BUBBLE_ROI) and len(b.text.strip()) >= 2
         ]
-        if bubble_visual or (not has_hud_anchors and len(dialogue_roi_boxes) >= 1 and len(boxes) >= 2):
+        if not live_hud_backpack_icon and (
+            bubble_visual or (not has_hud_anchors and len(dialogue_roi_boxes) >= 1 and len(boxes) >= 2)
+        ):
             has_boxes = any(b.box != (0, 0, 0, 0) for b in boxes)
             speaker = ""
             body_parts: list[str] = []

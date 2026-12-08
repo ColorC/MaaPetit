@@ -68,8 +68,10 @@ def build_default_state_graph() -> StateGraph:
     edges: list[TransitionEdge] = []
     hud_states = (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA)
 
-    # Modal recovery edges
+    # Modal & disconnect/login recovery edges
     for dst in hud_states:
+        edges.append(TransitionEdge(GameState.LOGIN_SCREEN, dst, "recover_login", "click_ui", 2, "自动重连/点击进入游戏"))
+        edges.append(TransitionEdge(GameState.LOADING, dst, "wait_loading", "none", 2, "等待加载完成"))
         edges.append(TransitionEdge(GameState.EXIT_CONFIRM, dst, "click_text:取消", "click_ui", 1, "取消退出确认"))
         edges.append(TransitionEdge(GameState.REWARD_POPUP, dst, "click:640,675", "click_ui", 1, "点空白处关闭奖励弹窗"))
         edges.append(TransitionEdge(GameState.DIALOGUE_TEXT, dst, "click:640,600", "click_ui", 2, "点击推进对话返回主界面"))
@@ -226,6 +228,15 @@ class StateMachineEngine:
         if act.startswith("click:"):
             xs, ys = act.split(":", 1)[1].split(",", 1)
             return self.backend.click(int(xs), int(ys), post_delay=settle), f"click({xs},{ys})"
+        if act == "recover_login":
+            for kw in ("重新连接", "确认", "进入游戏", "开始游戏", "点击进入"):
+                hit = next((b for b in boxes if kw in b.text), None)
+                if hit is not None:
+                    return self.backend.click(*hit.center, post_delay=3.0), f"recover_login({kw})"
+            return self.backend.click(640, 560, post_delay=3.0), "recover_login(center)"
+        if act == "wait_loading":
+            self.backend.sleep(2.5)
+            return True, "wait_loading(2.5s)"
         if act == "exit_dialogue_choice":
             exit_kws = ("再见", "下次再来", "先不了", "没什么事", "没事了", "下次再说", "离开", "取消")
             hit = next(

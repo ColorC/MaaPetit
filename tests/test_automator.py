@@ -688,6 +688,26 @@ class GameplayFacilitiesTests(unittest.TestCase):
         )
         self.assertEqual(hud_ping_over_ghost_dlg.state, GameState.MAIN_HUD_HOME)
 
+        # 10. Day-2 unlocked farming & eco house quests + meter-distance parser + overnight trail immunity
+        from automator.states import extract_beacon_distance_m
+
+        self.assertEqual(extract_beacon_distance_m([OCRBox("5米", (540, 537, 45, 13)), OCRBox("18米", (610, 320, 45, 18))]), 5)
+        q_harvest = classify_memo_quest("故事备忘", "云果的种植小课堂", ["收获成熟的水稻"])
+        self.assertFalse(q_harvest.cross_day)
+        self.assertEqual(q_harvest.action_kind, "harvest_crops")
+        self.assertEqual(q_harvest.target_npc, "云果")
+
+        q_eco = classify_memo_quest("故事备忘", "生态观察生态屋", ["前往生态屋与墨尔斯对话"])
+        self.assertFalse(q_eco.cross_day)
+        self.assertEqual(q_eco.action_kind, "talk_npc")
+        self.assertEqual(q_eco.target_npc, "墨尔斯")
+
+        # Overnight cream speech trails MUST NOT beat live golden Backpack icon at top-right!
+        trail_frame = np.full((720, 1280, 3), (200, 232, 240), dtype=np.uint8)  # warm cream everywhere
+        trail_frame[18:68, 1198:1248] = (30, 145, 235)  # BGR bright golden-orange backpack icon (H~17)
+        obs_trail = clf.classify(trail_frame, [OCRBox("遥望星空", (634, 573, 84, 23)), OCRBox("UID: 104895187", (1122, 701, 119, 17))])
+        self.assertEqual(obs_trail.state, GameState.MAIN_HUD_HOME)
+
 
 if __name__ == "__main__":
     unittest.main()

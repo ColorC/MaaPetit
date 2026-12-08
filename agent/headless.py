@@ -1034,7 +1034,10 @@ def cmd_run_facility(args) -> int:
         elif args.facility == "autopilot":
             ledger = DailyLedger(args.ledger) if args.ledger else None
             max_goals = int(getattr(args, "max_goals", 3) or 3)
-            out = AutonomousPlayerAgent().run_autopilot(engine, max_goals=max_goals, ledger=ledger)
+            include_daily = bool(getattr(args, "include_daily", False))
+            out = AutonomousPlayerAgent().run_autopilot(
+                engine, max_goals=max_goals, include_daily=include_daily, ledger=ledger
+            )
         else:
             out = {"ok": False, "state": "unknown_facility"}
 
@@ -1131,6 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--goal", default="sell_creatures", help="Merchant goal (sell_creatures|high_price_furniture)")
     p_rf.add_argument("--count", type=int, default=10, help="Max item count for merchant selling")
     p_rf.add_argument("--max-goals", type=int, default=3, help="Max actionable quests executed per autopilot run")
+    p_rf.add_argument("--include-daily", action="store_true", help="Run zero-spend daily claims (mail/events/footprints) before autopilot quests")
     p_rf.add_argument("--dry-run", action="store_true")
     p_rf.add_argument("--out", type=Path, default=None)
 

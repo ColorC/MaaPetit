@@ -60,6 +60,33 @@ def classify_memo_quest(tab: str, title: str, detail_lines: Sequence[str], box: 
             action_kind="deferred_cross_day",
         )
 
+    # Check unlocked farming/harvest quest (e.g. Day-2 "云果的种植小课堂: 收获成熟的水稻")
+    if any(k in joined for k in ("收获水稻", "收获成熟", "收获作物", "采摘", "云果的种植")):
+        return MemoQuestEntry(
+            tab=tab,
+            title=title,
+            objectives=objectives[:4],
+            cross_day=False,
+            box=box,
+            action_kind="harvest_crops",
+            target_npc="云果",
+            remaining_count=1,
+        )
+
+    # Check Eco House / facility milestone (e.g. Day-2 "生态观察生态屋: 前往生态屋 / 与墨尔斯对话")
+    if any(k in joined for k in ("生态屋", "生态观察", "墨尔斯")):
+        npc = next((n for n in ("墨尔斯", "莫白", "格连") if n in joined), "墨尔斯")
+        return MemoQuestEntry(
+            tab=tab,
+            title=title,
+            objectives=objectives[:4],
+            cross_day=False,
+            box=box,
+            action_kind="talk_npc",
+            target_npc=npc,
+            remaining_count=1,
+        )
+
     # Check creature selling objective (e.g., "向格连出售生物 (0/10)") — completed lines drop the (cur/tot) suffix!
     for line in detail_lines:
         if "出售生物" in line:
@@ -282,16 +309,22 @@ class AutonomousPlayerAgent:
         # 2. Scan 备忘录 quests to autonomously pick highest-value actionable work
         quests = self.scan_memo_quests(engine)
         priority_order = {
-            "sell_creatures": 1,
-            "talk_npc": 2,
-            "high_price_furniture": 3,
-            "house_upgrade": 4,
-            "star_express": 5,
+            "harvest_crops": 1,
+            "sell_creatures": 2,
+            "talk_npc": 3,
+            "high_price_furniture": 4,
+            "house_upgrade": 5,
+            "star_express": 6,
             "deferred_cross_day": 99,
             "inspect_only": 98,
         }
         actionable = sorted(
-            [q for q in quests if not q.cross_day and q.action_kind in ("sell_creatures", "talk_npc", "high_price_furniture")],
+            [
+                q
+                for q in quests
+                if not q.cross_day
+                and q.action_kind in ("harvest_crops", "sell_creatures", "talk_npc", "high_price_furniture")
+            ],
             key=lambda q: priority_order.get(q.action_kind, 50),
         )
         deferred = [q.to_dict() for q in quests if q.cross_day]
@@ -300,7 +333,22 @@ class AutonomousPlayerAgent:
         for q in actionable:
             if executed >= max(1, int(max_goals)):
                 break
-            if q.action_kind == "sell_creatures":
+            if q.action_kind == "harvest_crops":
+                # Walk toward 云果 / farmland and sweep-harvest mature crops, then re-check 问田
+                nav_res = self.navigator.walk_to_target(
+                    engine, q.target_npc or "云果", open_dialogue=False, max_steps=14
+                )
+                sweep = self.farming.interact_nearby_farm_plots(engine, max_actions=16, spiral_sweep=True)
+                after_farm = self.farming.inspect_and_claim_wentian(engine, ledger=ledger)
+                actions_taken.append(
+                    {
+                        "goal": q.title,
+                        "kind": q.action_kind,
+                        "result": {"nav": nav_res.to_dict(), "sweep": sweep, "wentian_after": after_farm},
+                    }
+                )
+                executed += 1
+            elif q.action_kind == "sell_creatures":
                 res = self.merchant.sell_category_items(
                     engine,
                     category="生物",
