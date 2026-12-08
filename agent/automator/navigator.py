@@ -349,26 +349,27 @@ class MapBeaconNavigator:
         detour_sign = 1
         locked_pill: OCRBox | None = existing[0] if existing else None
 
-        # Calibrated Spherical-Planet Map-GPS + Live Meter-Distance Closed-Loop Navigation (V4):
-        # Why NOT use `-(bcn.y - 385)` for N/S? Because 《星布谷地》 renders on a tiny curved spherical
-        # planet: targets 6..16m NORTH roll downward below screen center (`y=450..568`) and rise toward
-        # `y=386` as you approach! Meanwhile:
-        #   - 2D Map heading `(txy - pxy)` gives exact N/S/E/W direction (`+Y` = North, `+X` = East)
-        #   - Live `bcn.x - 640` gives exact horizontal (E/W) fine centering
-        #   - Live `dist_m` (`16m -> 11m -> 6m -> 3m -> 0m`) gives exact scalar progress feedback
-        #   - Calibrated 165px floating-joystick speed: ~2.0 m/s (~25 map_px/s) after ~0.35s startup.
-        heading_x, heading_y = 0.0, 1.0
-        pxy_cur = init_loc.get("player_xy")
-        txy_cur = init_loc.get("target_xy")
-        if pxy_cur and txy_cur:
-            heading_x = float(txy_cur[0] - pxy_cur[0])
-            heading_y = float(-(txy_cur[1] - pxy_cur[1]))
+        # Pure Closed-Loop `dist_m` + `bcn` Gradient Homing (V5 — Camera-Angle & Spherical-Horizon Agnostic):
+        # 1. `locate_and_track_on_map` turns on the live 3D `N米` beacon for `target_name`.
+        # 2. Each iteration reads `(dist_m, bcn)` on a clean black-wiped HUD (Map open+close wipes all ghost trails
+        #    without ever re-scanning portraits or relying on Map-vs-Camera yaw alignment!).
+        # 3. Spherical-horizon prior: `dx = dx_sign * (bcn.x - 640)`, `dy = dy_sign * (bcn.y - 360)` with `(+1, +1)`
+        #    (live-verified in `nav_diag4`: `16m -> 14 -> 11 -> 9 -> 6 -> 5 -> 3m` as `bcn.y: 568 -> 386`!).
+        # 4. Closed-loop scalar gradient on `dist_m`:
+        #    - `dist_m` decreased -> keep `(dx_sign, dy_sign)` and glide smoothly to 0m!
+        #    - `dist_m` increased -> flip `dy_sign` (or `dx_sign` if mostly horizontal) immediately!
+        #    - `dist_m` stalled for 2 steps -> perpendicular obstacle bypass around campfire/tent/tree!
+        def _wipe_black_hud() -> tuple[Any, list[OCRBox], Any]:
+            engine.navigate_to(GameState.MAP_OVERLAY, max_steps=5)
+            engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=5)
+            return engine.observe()
 
+        dx_sign = 1.0
+        dy_sign = 1.0
+        last_move: tuple[float, float] = (0.0, 1.0)
         prev_dist_m: int | None = None
-        if last_dist_m is not None and last_dist_m <= 80:
-            prev_dist_m = last_dist_m
         no_progress_streak = 0
-        steps_since_map = 0
+        flip_toggle = 0
 
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
@@ -384,18 +385,9 @@ class MapBeaconNavigator:
                     trace.append({"step": step, "event": "locked_interact", "text": hit.text, "box": list(hit.box)})
                     break
 
-                # Periodically refresh pure-black Map canvas (wipes ghost smears AND updates exact 2D heading!)
-                if steps_since_map >= 2 or (pxy_cur is None and steps_since_map >= 1):
-                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                    pxy_cur = re_loc.get("player_xy")
-                    txy_cur = re_loc.get("target_xy")
-                    if pxy_cur and txy_cur:
-                        hdx = float(txy_cur[0] - pxy_cur[0])
-                        hdy = float(-(txy_cur[1] - pxy_cur[1]))
-                        if math.hypot(hdx, hdy) >= 12.0:
-                            heading_x, heading_y = hdx, hdy
-                    steps_since_map = 0
-                    frame, boxes, obs = engine.observe()
+                # Always read `(dist_m, bcn)` on a freshly wiped pure-black frame (zero ghost smears!)
+                if step > 1:
+                    frame, boxes, obs = _wipe_black_hud()
                     pills = detect_dark_interact_pills(frame, boxes)
                     hit = next((p for p in pills if target_name in p.text), None)
                     if hit is not None:
@@ -411,17 +403,21 @@ class MapBeaconNavigator:
                     "step": step,
                     "beacon": list(bcn) if bcn else None,
                     "dist_m": cur_dist_m,
-                    "heading": [round(heading_x, 1), round(heading_y, 1)],
+                    "signs": [dx_sign, dy_sign],
                 }
 
-                # Scalar meter-distance gradient check
+                # Closed-loop gradient feedback on scalar `dist_m`
                 if cur_dist_m is not None and prev_dist_m is not None:
-                    if cur_dist_m > prev_dist_m + 1:
-                        # Distance increased -> overshot or heading inverted! Re-query Map or flip heading.
-                        heading_x, heading_y = -heading_x, -heading_y
+                    if cur_dist_m > prev_dist_m:
+                        # Distance got larger -> flip the dominant axis sign!
+                        if flip_toggle % 2 == 0:
+                            dy_sign *= -1.0
+                        else:
+                            dx_sign *= -1.0
+                        flip_toggle += 1
                         no_progress_streak = 0
-                        step_info["heading_flipped"] = True
-                    elif cur_dist_m >= prev_dist_m:
+                        step_info["flipped_signs"] = [dx_sign, dy_sign]
+                    elif cur_dist_m == prev_dist_m:
                         no_progress_streak += 1
                     else:
                         no_progress_streak = 0
@@ -429,42 +425,54 @@ class MapBeaconNavigator:
                     prev_dist_m = cur_dist_m
                     last_dist_m = cur_dist_m
 
-                hmag = math.hypot(heading_x, heading_y)
-                if hmag < 1e-3:
-                    heading_x, heading_y, hmag = 0.0, 1.0, 1.0
-                ux, uy = heading_x / hmag, heading_y / hmag
-
                 if no_progress_streak >= 2:
-                    # Physical obstacle (campfire/tent/fence) -> perpendicular bypass + forward!
-                    engine.backend.move_3d(-uy * detour_sign, ux * detour_sign, duration_s=1.4)
-                    engine.backend.move_3d(ux, uy, duration_s=1.0)
+                    # Physical obstacle (campfire/tent/tree/fence) -> perpendicular detour + forward
+                    ux, uy = last_move
+                    engine.backend.move_3d(-uy * detour_sign, ux * detour_sign, duration_s=1.45)
+                    engine.backend.move_3d(ux, uy, duration_s=1.05)
                     detour_sign *= -1
                     no_progress_streak = 0
-                    steps_since_map = 2  # force fresh Map heading next step
                     step_info["action"] = f"obstacle_bypass(sign={-detour_sign})"
-                else:
-                    # Blend exact 2D Map heading with fine horizontal (E/W) centering from live `bcn.x`
-                    move_x, move_y = ux, uy
-                    if bcn is not None and bcn[2] == "dist_anchor":
-                        x_err = max(-1.0, min(1.0, (bcn[0] - 640.0) / 260.0))
-                        move_x = 0.55 * ux + 0.45 * x_err if abs(uy) >= 0.4 else ux
+                elif bcn is not None:
+                    raw_dx = bcn[0] - 640.0
+                    raw_dy = bcn[1] - 360.0
+                    # Ensure meaningful vertical thrust whenever distance >= 3m even as bcn.y nears 360
+                    if abs(raw_dy) < 55.0 and (cur_dist_m is None or cur_dist_m >= 3):
+                        raw_dy = 90.0 if raw_dy >= 0 else -90.0
+                    mx = dx_sign * raw_dx
+                    my = dy_sign * raw_dy
+                    mmag = math.hypot(mx, my)
+                    if mmag < 1e-3:
+                        mx, my, mmag = 0.0, dy_sign, 1.0
+                    last_move = (mx / mmag, my / mmag)
 
                     if cur_dist_m is not None:
-                        if cur_dist_m >= 10:
-                            dur = min(2.4, 0.40 + cur_dist_m * 0.16)
-                        elif cur_dist_m >= 5:
-                            dur = 1.15
-                        elif cur_dist_m >= 3:
-                            dur = 0.80
+                        if cur_dist_m >= 12:
+                            dur = min(2.4, 0.45 + cur_dist_m * 0.14)
+                        elif cur_dist_m >= 6:
+                            dur = 1.35
+                        elif cur_dist_m >= 4:
+                            dur = 0.95
                         else:
-                            dur = 0.58
+                            dur = 0.72
                     else:
-                        d_map = math.hypot(txy_cur[0] - pxy_cur[0], txy_cur[1] - pxy_cur[1]) if (pxy_cur and txy_cur) else 80.0
-                        dur = max(0.75, min(2.4, 0.40 + d_map / 95.0))
-
-                    engine.backend.move_3d(move_x, move_y, duration_s=dur)
-                    steps_since_map += 1
-                    step_info["action"] = f"glide({move_x:.2f},{move_y:.2f},m={cur_dist_m},dur={dur:.2f})"
+                        dur = 1.25
+                    engine.backend.move_3d(mx, my, duration_s=dur)
+                    step_info["action"] = f"homing({mx:.1f},{my:.1f},m={cur_dist_m},dur={dur:.2f})"
+                else:
+                    # Target temporarily off-screen without beacon -> fallback to fresh Map locate
+                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+                    pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
+                    if pxy and txy:
+                        mdx = float(txy[0] - pxy[0])
+                        mdy = float(-(txy[1] - pxy[1]))
+                        mmag = math.hypot(mdx, mdy) or 1.0
+                        last_move = (mdx / mmag, mdy / mmag)
+                        engine.backend.move_3d(mdx, mdy, duration_s=1.5)
+                        step_info["action"] = f"map_fallback({mdx:.0f},{mdy:.0f})"
+                    else:
+                        engine.backend.move_3d(last_move[0], last_move[1], duration_s=1.0)
+                        step_info["action"] = "continue_heading"
 
                 trace.append(step_info)
                 engine.backend.sleep(0.32)
