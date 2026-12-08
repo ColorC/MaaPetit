@@ -56,8 +56,14 @@ class NavigationReport:
         return asdict(self)
 
 
-def _best_compact_blob(mask: np.ndarray, x0: int, y0: int) -> tuple[int, int] | None:
-    """Pick the most circular compact cyan blob (filters out long accumulated ghost trails)."""
+def _best_compact_blob(
+    mask: np.ndarray,
+    x0: int,
+    y0: int,
+    *,
+    prefer_near: tuple[int, int] | None = None,
+) -> tuple[int, int] | None:
+    """Pick the most circular compact cyan blob (preferring continuity near `prefer_near` when multiple pins exist)."""
     n_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     best_score = -1.0
     best_pt: tuple[int, int] | None = None
@@ -70,12 +76,16 @@ def _best_compact_blob(mask: np.ndarray, x0: int, y0: int) -> tuple[int, int] | 
         aspect = max(bw, bh) / max(1, min(bw, bh))
         if aspect > 3.2:
             continue
-        # Prefer compact, moderately sized circle (~120..1200 px^2)
+        cx = int(round(centroids[idx][0])) + x0
+        cy = int(round(centroids[idx][1])) + y0
         fill = area / max(1, bw * bh)
         score = fill * (1.0 / aspect) * min(area, 1000)
+        if prefer_near is not None:
+            dist = math.hypot(cx - prefer_near[0], cy - prefer_near[1])
+            score /= (1.0 + dist / 180.0)
         if score > best_score:
             best_score = score
-            best_pt = (int(round(centroids[idx][0])) + x0, int(round(centroids[idx][1])) + y0)
+            best_pt = (cx, cy)
     return best_pt
 
 
@@ -85,6 +95,7 @@ def detect_cyan_beacon(
     *,
     roi: tuple[int, int, int, int] = BEACON_ROI,
     boxes: Sequence[OCRBox] | None = None,
+    prefer_near: tuple[int, int] | None = None,
 ) -> tuple[int, int, str] | None:
     """Locate the live 3D waypoint beacon `(x, y, mode)` via `N米` OCR anchor + HSV cyan blob filter."""
     # Priority 1: Live `N米` distance readout printed directly underneath the tracked target's 3D beacon
@@ -120,14 +131,14 @@ def detect_cyan_beacon(
         diff = cv2.absdiff(patch, prev_frame[y0:y1, x0:x1])
         moved = (diff.max(axis=2) > 22).astype(np.uint8) * 255
         fresh = cv2.bitwise_and(cyan, moved)
-        pt = _best_compact_blob(fresh, x0, y0)
+        pt = _best_compact_blob(fresh, x0, y0, prefer_near=prefer_near)
         if pt is not None:
             return (pt[0], pt[1], "fresh")
         if cv2.countNonZero(fresh) >= 30:
             ys, xs = np.where(fresh > 0)
             return (int(xs.mean()) + x0, int(ys.mean()) + y0, "fresh")
 
-    pt = _best_compact_blob(cyan, x0, y0)
+    pt = _best_compact_blob(cyan, x0, y0, prefer_near=prefer_near)
     if pt is not None:
         return (pt[0], pt[1], "static")
     if cv2.countNonZero(cyan) >= 35:
@@ -400,7 +411,11 @@ class MapBeaconNavigator:
                 cur_dist_m = extract_beacon_distance_m(boxes)
                 if cur_dist_m is not None and cur_dist_m > 80:
                     cur_dist_m = None
-                bcn = detect_cyan_beacon(frame, None, boxes=boxes)
+                bcn = detect_cyan_beacon(frame, None, boxes=boxes, prefer_near=prev_bcn_xy)
+                # When `dist_anchor` (`N米`) freshly locks on after an off-screen clamp flip, reset to
+                # spherical-horizon prior (+1.0, +1.0) so we home INWARD instead of walking back off-screen!
+                if bcn is not None and bcn[2] == "dist_anchor" and prev_dist_m is None and dy_sign < 0:
+                    dy_sign = 1.0
                 step_info: dict[str, Any] = {
                     "step": step,
                     "beacon": list(bcn) if bcn else None,

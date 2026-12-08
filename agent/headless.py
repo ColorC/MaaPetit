@@ -1016,6 +1016,10 @@ def cmd_run_facility(args) -> int:
             target = (getattr(args, "target", "") or "格连").strip()
             cat = (getattr(args, "category", "") or "友邻").strip()
             out = MapBeaconNavigator().walk_to_target(engine, target, category=cat).to_dict()
+        elif args.facility == "talk":
+            target = (getattr(args, "target", "") or "莫白").strip()
+            prefs = ("旅行", "星海", "准备", "生态", "烹饪", "料理", "友邻", "亲密", "定居", "种植", "水稻", "聊聊", "聊")
+            out = AutonomousPlayerAgent().talk_and_complete_npc_quest(engine, target, prefer_keywords=prefs)
         elif args.facility == "merchant":
             goal = (getattr(args, "goal", "") or "sell_creatures").strip()
             merchant_name = (getattr(args, "target", "") or "格连").strip()
@@ -1117,8 +1121,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp = sub.add_parser("export-starter-blueprint", help="Export starter full-island homestead blueprint JSON")
     p_exp.add_argument("--out-file", type=Path, required=True)
 
-    p_rf = sub.add_parser("run-facility", help="Run a high-level facility (daily/events/story/homestead/navigate/merchant/farming/autopilot) via state machine")
-    p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead", "navigate", "merchant", "farming", "autopilot"])
+    p_rf = sub.add_parser("run-facility", help="Run a high-level facility (daily/events/story/homestead/navigate/talk/merchant/farming/autopilot) via state machine")
+    p_rf.add_argument("--facility", required=True, choices=["daily", "events", "story", "homestead", "navigate", "talk", "merchant", "farming", "autopilot"])
     p_rf.add_argument("--transport", default="win32_strict_bg", choices=["win32_strict_bg", "adb_touch"])
     p_rf.add_argument("--adb-path", default="")
     p_rf.add_argument("--adb-serial", default="auto")
