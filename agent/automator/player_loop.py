@@ -327,8 +327,8 @@ class AutonomousPlayerAgent:
                     ]
                     picked = safe[0] if safe else None
                 if picked is not None:
-                    slot_key = (picked.center[0] // 32, picked.center[1] // 32)
-                    # Never click the exact same choice slot > 2 times (defeats ghosted choice menus even with OCR flicker!)
+                    slot_key = (0, picked.center[1] // 48)
+                    # Never click the exact same choice row > 2 times (defeats ghosted choice menus even with OCR width jitter!)
                     if pill_slot_clicks.get(slot_key, 0) < 2:
                         pill_slot_clicks[slot_key] = pill_slot_clicks.get(slot_key, 0) + 1
                         chosen.append(picked.text.strip())
@@ -338,7 +338,7 @@ class AutonomousPlayerAgent:
                 else:
                     exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来", "下次再商量"))), None)
                     if exit_opt is not None:
-                        slot_key = (exit_opt.center[0] // 32, exit_opt.center[1] // 32)
+                        slot_key = (0, exit_opt.center[1] // 48)
                         if pill_slot_clicks.get(slot_key, 0) < 2:
                             pill_slot_clicks[slot_key] = pill_slot_clicks.get(slot_key, 0) + 1
                             engine.backend.click(*exit_opt.center, post_delay=1.0)

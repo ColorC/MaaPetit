@@ -670,7 +670,8 @@ class MapBeaconNavigator:
                 trace=trace,
             )
 
-        engine.backend.click(*locked_pill.center, post_delay=1.4)
+        # NPC interaction triggers a ~2.5s turn-around & camera zoom animation before Line #1 appears
+        engine.backend.click(*locked_pill.center, post_delay=2.5)
         choices_found: list[str] = []
         for adv in range(max(1, int(max_dialogue_advances))):
             d_frame, d_boxes, d_obs = engine.observe()
