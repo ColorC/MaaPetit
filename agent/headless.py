@@ -1033,9 +1033,15 @@ def cmd_run_facility(args) -> int:
         elif args.facility == "farming":
             ledger = DailyLedger(args.ledger) if args.ledger else None
             fac = FarmingFacility()
-            wentian = fac.inspect_and_claim_wentian(engine, ledger=ledger)
-            nearby = fac.interact_nearby_farm_plots(engine)
-            out = {"ok": bool(wentian.get("ok")), "wentian": wentian, "nearby_plots": nearby}
+            wentian_before = fac.inspect_and_claim_wentian(engine, ledger=ledger)
+            nearby = fac.interact_nearby_farm_plots(engine, max_actions=45, spiral_sweep=True)
+            wentian_after = fac.inspect_and_claim_wentian(engine, ledger=ledger)
+            out = {
+                "ok": bool(wentian_after.get("ok")),
+                "wentian_before": wentian_before,
+                "nearby_plots": nearby,
+                "wentian": wentian_after,
+            }
         elif args.facility == "autopilot":
             ledger = DailyLedger(args.ledger) if args.ledger else None
             max_goals = int(getattr(args, "max_goals", 3) or 3)

@@ -356,7 +356,7 @@ class MapBeaconNavigator:
         target_name: str,
         *,
         category: str = "友邻",
-        max_steps: int = 26,
+        max_steps: int = 18,
         open_dialogue: bool = True,
         max_dialogue_advances: int = 6,
         arrive_dist_m: int = 3,
@@ -495,9 +495,15 @@ class MapBeaconNavigator:
                     else:
                         mmag = map_dist or 1.0
                         last_move = (mdx / mmag, mdy / mmag)
-                        dur = min(3.2, max(1.0, map_dist / 36.0))
-                        engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                        step_info["action"] = f"map_gps({mdx:.0f},{mdy:.0f},dist={map_dist:.0f},dur={dur:.2f})"
+                        if map_dist > 150.0:
+                            # Two back-to-back strides (~110 map_px) per Map check to halve overhead on cross-island trips
+                            engine.backend.move_3d(mdx, mdy, duration_s=2.4)
+                            engine.backend.move_3d(mdx, mdy, duration_s=2.2)
+                            step_info["action"] = f"map_gps_2x({mdx:.0f},{mdy:.0f},dist={map_dist:.0f})"
+                        else:
+                            dur = min(3.0, max(1.0, map_dist / 32.0))
+                            engine.backend.move_3d(mdx, mdy, duration_s=dur)
+                            step_info["action"] = f"map_gps({mdx:.0f},{mdy:.0f},dist={map_dist:.0f},dur={dur:.2f})"
                     trace.append(step_info)
                     engine.backend.sleep(0.30)
                     frame, boxes, obs = engine.observe()

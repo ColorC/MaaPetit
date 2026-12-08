@@ -140,34 +140,65 @@ class FarmingFacility:
         self,
         engine: StateMachineEngine,
         *,
-        max_actions: int = 12,
+        max_actions: int = 30,
         spiral_sweep: bool = False,
     ) -> dict[str, Any]:
-        """Execute nearby harvest/water/plant/weed interact pills; optionally walk a small grid sweep."""
+        """Execute nearby harvest/water/plant/weed interact pills with frame-diff ghost rejection & snake grid sweep."""
+        import cv2
+        import numpy as np
+
         actions: list[dict[str, Any]] = []
-        farm_verbs = ("收获", "采摘", "浇水", "播种", "种植", "施肥", "拔草", "水稻", "番茄", "小麦")
-        sweep_dirs = ((1, 0), (0, 1), (-1, 0), (-1, 0), (0, -1), (0, -1), (1, 0), (1, 0))
+        # Strict action verbs only — never include crop nouns ("水稻"/"番茄") so floating crop labels aren't clicked.
+        farm_verbs = ("采摘", "收获", "浇水", "播种", "种植", "施肥", "拔草")
+        # Expanding snake grid (~0.9m per 0.55s step) covers a full ~4.5m x 4.5m farm plot patch around start
+        sweep_dirs = (
+            (1, 0), (1, 0), (0, -1), (-1, 0), (-1, 0), (-1, 0), (-1, 0),
+            (0, -1), (1, 0), (1, 0), (1, 0), (1, 0),
+            (0, 1), (0, 1), (0, 1), (-1, 0), (-1, 0), (-1, 0), (-1, 0),
+            (0, 1), (1, 0), (1, 0), (1, 0), (1, 0),
+        )
         sweep_idx = 0
+        spot_clicks = 0
+        prev_crop_roi = None
 
         for idx in range(max(1, int(max_actions))):
             frame, boxes, obs = engine.observe()
             if obs.state == GameState.REWARD_POPUP:
-                engine.backend.click(640, 675, post_delay=0.5)
+                engine.backend.click(640, 675, post_delay=0.55)
+                prev_crop_roi = None
                 continue
             pills = detect_dark_interact_pills(frame, boxes)
             hit = next((p for p in pills if any(v in p.text for v in farm_verbs)), None)
-            if hit is not None:
-                engine.backend.click(*hit.center, post_delay=1.0)
-                actions.append({"idx": idx + 1, "text": hit.text, "center": list(hit.center)})
+
+            # Frame-diff check on center crop/pill ROI to reject ghosted "[采摘]" pills after tile is already empty
+            cur_roi = (
+                frame[260:540, 420:960]
+                if (frame is not None and getattr(frame, "ndim", 0) == 3 and frame.shape[0] >= 540 and frame.shape[1] >= 960)
+                else None
+            )
+            roi_diff = (
+                float(np.mean(cv2.absdiff(cur_roi, prev_crop_roi)))
+                if (cur_roi is not None and prev_crop_roi is not None)
+                else 99.0
+            )
+
+            if hit is not None and spot_clicks < 3 and (spot_clicks == 0 or roi_diff >= 0.8):
+                prev_crop_roi = cur_roi.copy() if cur_roi is not None else None
+                engine.backend.click(*hit.center, post_delay=1.1)
+                spot_clicks += 1
+                actions.append({"idx": idx + 1, "text": hit.text.strip(), "center": list(hit.center), "spot_click": spot_clicks})
                 continue
+
             if spiral_sweep and sweep_idx < len(sweep_dirs):
                 dx, dy = sweep_dirs[sweep_idx]
                 sweep_idx += 1
-                engine.backend.move_3d(float(dx), float(dy), duration_s=0.90)
-                engine.backend.sleep(0.30)
+                spot_clicks = 0
+                prev_crop_roi = None
+                engine.backend.move_3d(float(dx), float(dy), duration_s=0.55)
+                engine.backend.sleep(0.28)
                 continue
             break
-        return {"ok": True, "actions_count": len(actions), "actions": actions}
+        return {"ok": True, "actions_count": len(actions), "sweep_steps": sweep_idx, "actions": actions}
 
     def precision_plant_batch(
         self,
