@@ -820,6 +820,23 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertEqual(bcn_anchor[2], "dist_anchor")
         self.assertEqual((bcn_anchor[0], bcn_anchor[1]), (680, 491))
 
+        # 21. Live NPC golden-tan speaker badge ("莫白" at (336,456)) MUST classify as DIALOGUE_TEXT
+        # even when Android 12 leaves top-right golden Backpack icon + ping ghosted behind!
+        dlg_ghost_hud = np.full((720, 1280, 3), 60, dtype=np.uint8)
+        dlg_ghost_hud[18:68, 1198:1248] = (30, 145, 235)  # ghosted top-right golden backpack icon
+        dlg_ghost_hud[442:498, 305:425] = (115, 185, 225)  # live golden-tan NPC speaker pill
+        obs_dlg_mobai = clf.classify(
+            dlg_ghost_hud,
+            [
+                OCRBox("64ms", (34, 67, 63, 28)),
+                OCRBox("莫白", (336, 456, 56, 32)),
+                OCRBox("关于烹饪台的事记得及时补充。", (520, 532, 260, 30)),
+                OCRBox("UID: 104895187", (1124, 701, 116, 17)),
+            ],
+        )
+        self.assertEqual(obs_dlg_mobai.state, GameState.DIALOGUE_TEXT)
+        self.assertEqual(obs_dlg_mobai.dialogue_speaker, "莫白")
+
 
 if __name__ == "__main__":
     unittest.main()

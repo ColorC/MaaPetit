@@ -264,11 +264,15 @@ class AutonomousPlayerAgent:
         max_dialogue_steps: int = 32,
     ) -> dict[str, Any]:
         """Walk to `npc_name` via Map + Cyan Beacon and safely complete a quest conversation."""
-        nav = self.navigator.walk_to_target(engine, npc_name, open_dialogue=True)
-        if not nav.ok:
-            return {"ok": False, "npc": npc_name, "phase": nav.phase, "nav": nav.to_dict()}
+        _, _, cur_obs = engine.observe()
+        # If we are ALREADY inside an active dialogue with this NPC, continue it directly without re-navigating!
+        if cur_obs.state not in (GameState.DIALOGUE_TEXT, GameState.DIALOGUE_CHOICE):
+            nav = self.navigator.walk_to_target(engine, npc_name, open_dialogue=True)
+            if not nav.ok:
+                return {"ok": False, "npc": npc_name, "phase": nav.phase, "nav": nav.to_dict()}
 
         chosen: list[str] = []
+        avoid_shop_menus = ("房屋服务", "买东西", "卖东西", "商店")
         for step in range(max(1, int(max_dialogue_steps))):
             frame, boxes, obs = engine.observe()
             skip_box = StateMachineEngine._find_tutorial_skip_box(boxes)
@@ -283,12 +287,16 @@ class AutonomousPlayerAgent:
 
             pills = detect_dialogue_choice_pills(frame, boxes)
             if pills:
-                picked = self.dialogue.choose_option(pills, prefer_keywords=prefer_keywords)
+                # Filter out non-quest shop/service menus unless explicitly requested in prefer_keywords
+                quest_pills = [
+                    p for p in pills
+                    if not any(m in p.text for m in avoid_shop_menus if not any(m[:2] in pk for pk in prefer_keywords))
+                ] or pills
+                picked = self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords)
                 if picked is None:
-                    # Fallback: avoid blacklist, pick first non-exit choice
                     safe = [
                         p
-                        for p in pills
+                        for p in quest_pills
                         if not any(bad in p.text for bad in DANGEROUS_CHOICE_BLACKLIST)
                     ]
                     picked = safe[0] if safe else None
@@ -296,7 +304,6 @@ class AutonomousPlayerAgent:
                     chosen.append(picked.text.strip())
                     engine.backend.click(*picked.center, post_delay=1.1)
                     continue
-                # Only exit choices remain -> tap safe exit / close
                 exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来"))), None)
                 if exit_opt is not None:
                     engine.backend.click(*exit_opt.center, post_delay=1.0)

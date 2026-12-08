@@ -296,6 +296,41 @@ def extract_beacon_distance_m(boxes: Sequence[OCRBox]) -> int | None:
     return min(vals) if vals else None
 
 
+DIALOGUE_NPC_NAMES = ("莫白", "格连", "艾莎莎尼", "云果", "墨尔斯", "萨飞里", "鹊可", "妮妙", "Oxyoda")
+
+
+def _detect_live_dialogue_speaker_badge(frame: np.ndarray | None, boxes: Sequence[OCRBox]) -> OCRBox | None:
+    """Detect the live golden-tan NPC speaker nameplate pill at bottom-left `(280..500, 430..525)` during dialogue.
+
+    On Android 12, entering NPC dialogue leaves the top-right Backpack icon ghosted behind the scene,
+    so a live speaker badge on its golden-tan pill (`H in [15,32], S>=60, V>=165`) uniquely overrides
+    ghosted HUD signals without ever firing on overworld HUD or ambient speech trails!
+    """
+    for b in boxes:
+        t = b.text.strip()
+        if not t or not any(n == t or (len(t) <= 6 and n in t) for n in DIALOGUE_NPC_NAMES):
+            continue
+        if b.box == (0, 0, 0, 0) or not b.in_roi((280, 430, 220, 95)):
+            continue
+        if frame is not None and frame.ndim == 3:
+            cx, cy = b.center
+            px0, py0 = max(0, b.x - 28), max(0, cy - 18)
+            px1, py1 = min(frame.shape[1], b.x + b.w + 28), min(frame.shape[0], cy + 18)
+            patch = frame[py0:py1, px0:px1]
+            if patch.size > 0:
+                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                tan_gold = (
+                    (hsv[:, :, 0] >= 14)
+                    & (hsv[:, :, 0] <= 34)
+                    & (hsv[:, :, 1] >= 55)
+                    & (hsv[:, :, 2] >= 160)
+                )
+                if float(np.mean(tan_gold)) < 0.25:
+                    continue
+        return b
+    return None
+
+
 def detect_dark_interact_pills(
     frame: np.ndarray | None,
     boxes: Sequence[OCRBox],
@@ -551,12 +586,47 @@ class ScreenClassifier:
         )
         overlay_blocked_by_hud = live_hud_backpack_icon or (has_coords and top_right_hud_hits >= 2)
 
-        # Live right-side NPC dialogue choice pills (hidden when top-right HUD, live ping HUD, or fullscreen Activity/Footprints/Mail is active!)
+        # Live NPC dialogue speaker badge (`莫白`/`格连`/`艾莎莎尼`... on golden-tan pill at bottom-left)
+        # beats ghosted top-right HUD on Android 12 when genuinely inside an active NPC conversation!
+        live_speaker_badge = _detect_live_dialogue_speaker_badge(frame, boxes) if has_coords else None
+        live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
         fullscreen_non_dialogue = any(
             kw in all_text
             for kw in ("树下七日七盏茶", "种星成长礼", "致种星人的一封信", "好星友就这么搭", "足迹手册", "飞件箱")
         )
-        live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
+        if live_speaker_badge is not None and not fullscreen_non_dialogue and not phone_header_live:
+            if len(live_choice_pills) >= 1:
+                return WorldObservation(
+                    state=GameState.DIALOGUE_CHOICE,
+                    confidence=0.96,
+                    location="ui",
+                    cursor_locked=False,
+                    dialogue_speaker=live_speaker_badge.text.strip(),
+                    dialogue_choices=[p.text.strip() for p in live_choice_pills],
+                    ping_ms=ping_ms,
+                    uid=uid,
+                    ocr_count=len(boxes),
+                    matched_signals=["live_speaker_badge_choice"],
+                )
+            body_parts = [
+                b.text.strip()
+                for b in sorted(boxes, key=lambda item: (item.y, item.x))
+                if b.box != (0, 0, 0, 0) and b.in_roi(DIALOGUE_BUBBLE_ROI) and "UID" not in b.text.upper()
+            ]
+            return WorldObservation(
+                state=GameState.DIALOGUE_TEXT,
+                confidence=0.95,
+                location="ui",
+                cursor_locked=False,
+                dialogue_speaker=live_speaker_badge.text.strip(),
+                dialogue_text=" ".join(body_parts),
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["live_speaker_badge_text"],
+            )
+
+        # Live right-side NPC dialogue choice pills (hidden when top-right HUD, live ping HUD, or fullscreen Activity/Footprints/Mail is active!)
         if (
             len(live_choice_pills) >= 2
             and not cursor_locked
