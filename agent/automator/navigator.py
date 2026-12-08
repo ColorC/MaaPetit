@@ -481,7 +481,7 @@ class MapBeaconNavigator:
                         step_info["event"] = "arrived_near_map_target"
                         trace.append(step_info)
                         break
-                    if prev_map_dist is not None and (prev_map_dist - map_dist) < 10.0:
+                    if prev_map_dist is not None and (prev_map_dist - map_dist) < 10.0 and map_dist > 26.0:
                         map_stall_streak += 1
                     else:
                         map_stall_streak = 0
@@ -503,7 +503,8 @@ class MapBeaconNavigator:
                             engine.backend.move_3d(mdx, mdy, duration_s=2.2)
                             step_info["action"] = f"map_gps_2x({mdx:.0f},{mdy:.0f},dist={map_dist:.0f})"
                         else:
-                            dur = min(3.0, max(1.0, map_dist / 32.0))
+                            # Smooth proportional slowdown all the way down to 0.36s micro-steps (~5px) so we NEVER leap past NPCs!
+                            dur = min(3.0, max(0.36, map_dist / 36.0))
                             engine.backend.move_3d(mdx, mdy, duration_s=dur)
                             step_info["action"] = f"map_gps({mdx:.0f},{mdy:.0f},dist={map_dist:.0f},dur={dur:.2f})"
                     trace.append(step_info)
