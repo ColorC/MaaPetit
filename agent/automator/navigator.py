@@ -338,10 +338,11 @@ class MapBeaconNavigator:
         locked_pill: OCRBox | None = existing[0] if existing else None
 
         # Stage 1: Calibrated Pure-Black Map GPS approach.
-        # Empirical 165px floating-joystick physics: ~0.38s startup dead-time + ~480 map_px/s cruise speed.
-        # (`dur <= 0.35s` moves ~0px; `dur = 0.38 + dist_map / 480.0` lands within ~1.5m without leap-frogging!)
-        startup_dead_s = 0.38
-        cruise_px_per_sec = 480.0
+        # Empirical 165px floating-joystick physics (R^2=0.998 across 6 live measurements):
+        #   0.49s -> 4px, 0.51s -> 9px, 0.87s -> 250px, 0.96s -> 300px
+        #   => dist_map = max(0, dur - 0.48) * 620.0
+        startup_dead_s = 0.48
+        cruise_px_per_sec = 620.0
         if locked_pill is None and init_loc.get("player_xy") and init_loc.get("target_xy"):
             pxy, txy = init_loc["player_xy"], init_loc["target_xy"]
             prev_pxy: list[int] | None = None
@@ -353,12 +354,12 @@ class MapBeaconNavigator:
                 mdy = -(txy[1] - pxy[1])
                 if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 16.0:
                     # Wide perpendicular bypass to clear buildings / campsite tents / ponds
-                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=0.95)
+                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=0.82)
                     engine.backend.move_3d(mdx, mdy, duration_s=0.68)
                     detour_sign *= -1
                     trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": "gps_detour"})
                 else:
-                    dur = max(0.44, min(1.85, startup_dead_s + (dist_map / cruise_px_per_sec) * 0.85))
+                    dur = max(0.54, min(1.85, startup_dead_s + (dist_map / cruise_px_per_sec) * 0.92))
                     engine.backend.move_3d(mdx, mdy, duration_s=dur)
                     trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": f"gps_walk({mdx},{mdy},dur={dur:.2f})"})
                 engine.backend.sleep(0.35)
@@ -428,7 +429,7 @@ class MapBeaconNavigator:
                 if clean_frame_fresh and bcn is not None and bcn[2] == "dist_anchor" and cur_dist_m is not None and cur_dist_m <= 35:
                     dx = bcn[0] - 640
                     dy = -(bcn[1] - 385)
-                    dur = max(0.46, min(0.76, startup_dead_s + cur_dist_m * 0.025))
+                    dur = max(0.55, min(0.85, startup_dead_s + cur_dist_m * 0.022))
                     engine.backend.move_3d(dx, dy, duration_s=dur)
                     clean_frame_fresh = False
                     step_info["action"] = f"clean_homing({dx},{dy},m={cur_dist_m},dur={dur:.2f})"
@@ -444,16 +445,16 @@ class MapBeaconNavigator:
                             mdx = txy[0] - pxy[0]
                             mdy = -(txy[1] - pxy[1])
                             d_map = math.hypot(mdx, mdy)
-                            dur = max(0.46, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.82))
+                            dur = max(0.54, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.92))
                             engine.backend.move_3d(mdx, mdy, duration_s=dur)
                             step_info["action"] = f"reanchor_gps({mdx},{mdy},d={d_map:.1f},dur={dur:.2f})"
                             step_info["map_refresh"] = {"player_xy": pxy, "target_xy": txy}
                             spiral_idx = 0
                         else:
-                            engine.backend.move_3d(sdx, sdy, duration_s=0.52)
+                            engine.backend.move_3d(sdx, sdy, duration_s=0.60)
                             step_info["action"] = f"spiral_after_wipe({sdx},{sdy})"
                     else:
-                        engine.backend.move_3d(sdx, sdy, duration_s=0.52)
+                        engine.backend.move_3d(sdx, sdy, duration_s=0.60)
                         clean_frame_fresh = False
                         step_info["action"] = f"spiral({sdx},{sdy},idx={spiral_idx})"
                 else:
@@ -464,7 +465,7 @@ class MapBeaconNavigator:
                     if pxy and txy:
                         mdx = txy[0] - pxy[0]
                         mdy = -(txy[1] - pxy[1])
-                        dur = max(0.46, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.82))
+                        dur = max(0.54, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.92))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
                         step_info["action"] = f"reanchor_gps({mdx},{mdy},dur={dur:.2f})"
                     else:
