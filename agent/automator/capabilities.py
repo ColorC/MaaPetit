@@ -328,7 +328,7 @@ class AdbTouchBackend(InputBackend):
         sx, sy = int(cx), int(cy)
         tx = int(max(40, min(580, round(cx + nx * drag_px))))
         ty = int(max(220, min(690, round(cy - ny * drag_px))))  # screen Y goes downward
-        dur_ms = max(220, int(round(duration_s * 1000)))
+        dur_ms = max(100, int(round(duration_s * 1000)))
         if sprint:
             sp = self._key_points.get("sprint")
             if sp is not None:
