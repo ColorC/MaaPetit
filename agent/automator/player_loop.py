@@ -263,7 +263,7 @@ class AutonomousPlayerAgent:
         prefer_keywords: Sequence[str] = (),
         quest_title: str = "",
         quest_tab: str = "故事备忘",
-        max_dialogue_steps: int = 32,
+        max_dialogue_steps: int = 60,
     ) -> dict[str, Any]:
         """Walk to `npc_name` via Map + Quest `N米` Beacon and safely complete a quest conversation.
 
