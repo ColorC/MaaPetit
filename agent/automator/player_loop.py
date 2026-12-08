@@ -279,8 +279,7 @@ class AutonomousPlayerAgent:
         avoid_shop_menus = ("房屋服务", "买东西", "卖东西", "商店")
         prev_roi = None
         stale_taps = 0
-        last_pill_sig = ""
-        same_pill_streak = 0
+        pill_slot_clicks: dict[tuple[int, int], int] = {}
 
         for step in range(max(1, int(max_dialogue_steps))):
             frame, boxes, obs = engine.observe()
@@ -303,36 +302,35 @@ class AutonomousPlayerAgent:
 
             pills = detect_dialogue_choice_pills(frame, boxes)
             if pills:
-                pill_sig = "|".join(p.text.strip()[:6] for p in pills)
-                if pill_sig == last_pill_sig:
-                    same_pill_streak += 1
-                else:
-                    last_pill_sig = pill_sig
-                    same_pill_streak = 0
-
-                # If identical choice pills persist for >= 2 taps, they are ghosted on Android 12 -> advance via center tap!
-                if same_pill_streak < 2:
-                    quest_pills = [
-                        p for p in pills
-                        if not any(m in p.text for m in avoid_shop_menus if not any(m[:2] in pk for pk in prefer_keywords))
-                    ] or pills
-                    picked = self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords)
-                    if picked is None:
-                        safe = [
-                            p
-                            for p in quest_pills
-                            if not any(bad in p.text for bad in DANGEROUS_CHOICE_BLACKLIST)
-                        ]
-                        picked = safe[0] if safe else None
-                    if picked is not None:
+                quest_pills = [
+                    p for p in pills
+                    if not any(m in p.text for m in avoid_shop_menus if not any(m[:2] in pk for pk in prefer_keywords))
+                ] or pills
+                picked = self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords)
+                if picked is None:
+                    safe = [
+                        p
+                        for p in quest_pills
+                        if not any(bad in p.text for bad in DANGEROUS_CHOICE_BLACKLIST)
+                    ]
+                    picked = safe[0] if safe else None
+                if picked is not None:
+                    slot_key = (picked.center[0] // 32, picked.center[1] // 32)
+                    # Never click the exact same choice slot > 2 times (defeats ghosted choice menus even with OCR flicker!)
+                    if pill_slot_clicks.get(slot_key, 0) < 2:
+                        pill_slot_clicks[slot_key] = pill_slot_clicks.get(slot_key, 0) + 1
                         chosen.append(picked.text.strip())
                         engine.backend.click(*picked.center, post_delay=1.1)
                         stale_taps = 0
                         continue
+                else:
                     exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来", "下次再商量"))), None)
                     if exit_opt is not None:
-                        engine.backend.click(*exit_opt.center, post_delay=1.0)
-                        break
+                        slot_key = (exit_opt.center[0] // 32, exit_opt.center[1] // 32)
+                        if pill_slot_clicks.get(slot_key, 0) < 2:
+                            pill_slot_clicks[slot_key] = pill_slot_clicks.get(slot_key, 0) + 1
+                            engine.backend.click(*exit_opt.center, post_delay=1.0)
+                            break
 
             if diff_val < 0.8:
                 stale_taps += 1

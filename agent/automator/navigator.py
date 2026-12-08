@@ -490,9 +490,11 @@ class MapBeaconNavigator:
                         elif cur_dist_m >= 6:
                             dur = 1.35
                         elif cur_dist_m >= 4:
-                            dur = 0.95
+                            dur = 0.90
+                        elif cur_dist_m == 3:
+                            dur = 0.70
                         else:
-                            dur = 0.72
+                            dur = 0.56
                     else:
                         # Binary-search step halving when beacon flips across screen center X (overshoot!)
                         if old_bcn_xy is not None and ((old_bcn_xy[0] - 640.0) * (bcn[0] - 640.0) < -4000.0):
