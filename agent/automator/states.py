@@ -587,14 +587,21 @@ class ScreenClassifier:
         overlay_blocked_by_hud = live_hud_backpack_icon or (has_coords and top_right_hud_hits >= 2)
 
         # Live NPC dialogue speaker badge (`莫白`/`格连`/`艾莎莎尼`... on golden-tan pill at bottom-left)
-        # beats ghosted top-right HUD on Android 12 when genuinely inside an active NPC conversation!
+        # Active when NOT overlaid by live overworld HUD (`not live_hud_backpack_icon` and `ping_ms is None`),
+        # so ghosted speaker pills left in Android 12's background buffer never hijack MAIN_HUD_HOME!
         live_speaker_badge = _detect_live_dialogue_speaker_badge(frame, boxes) if has_coords else None
         live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
         fullscreen_non_dialogue = any(
             kw in all_text
             for kw in ("树下七日七盏茶", "种星成长礼", "致种星人的一封信", "好星友就这么搭", "足迹手册", "飞件箱")
         )
-        if live_speaker_badge is not None and not fullscreen_non_dialogue and not phone_header_live:
+        if (
+            live_speaker_badge is not None
+            and not fullscreen_non_dialogue
+            and not phone_header_live
+            and not live_hud_backpack_icon
+            and ping_ms is None
+        ):
             if len(live_choice_pills) >= 1:
                 return WorldObservation(
                     state=GameState.DIALOGUE_CHOICE,

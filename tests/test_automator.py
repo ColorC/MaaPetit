@@ -820,15 +820,13 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertEqual(bcn_anchor[2], "dist_anchor")
         self.assertEqual((bcn_anchor[0], bcn_anchor[1]), (680, 491))
 
-        # 21. Live NPC golden-tan speaker badge ("莫白" at (336,456)) MUST classify as DIALOGUE_TEXT
-        # even when Android 12 leaves top-right golden Backpack icon + ping ghosted behind!
-        dlg_ghost_hud = np.full((720, 1280, 3), 60, dtype=np.uint8)
-        dlg_ghost_hud[18:68, 1198:1248] = (30, 145, 235)  # ghosted top-right golden backpack icon
-        dlg_ghost_hud[442:498, 305:425] = (115, 185, 225)  # live golden-tan NPC speaker pill
+        # 21. Live NPC golden-tan speaker badge ("莫白" at (336,456)) classifies as DIALOGUE_TEXT
+        # when live HUD is not overlaid, while ghosted badge behind live HUD stays MAIN_HUD_HOME!
+        dlg_clean = np.full((720, 1280, 3), 60, dtype=np.uint8)
+        dlg_clean[442:498, 305:425] = (115, 185, 225)  # live golden-tan NPC speaker pill
         obs_dlg_mobai = clf.classify(
-            dlg_ghost_hud,
+            dlg_clean,
             [
-                OCRBox("64ms", (34, 67, 63, 28)),
                 OCRBox("莫白", (336, 456, 56, 32)),
                 OCRBox("关于烹饪台的事记得及时补充。", (520, 532, 260, 30)),
                 OCRBox("UID: 104895187", (1124, 701, 116, 17)),
@@ -836,6 +834,18 @@ class GameplayFacilitiesTests(unittest.TestCase):
         )
         self.assertEqual(obs_dlg_mobai.state, GameState.DIALOGUE_TEXT)
         self.assertEqual(obs_dlg_mobai.dialogue_speaker, "莫白")
+
+        dlg_ghost_under_hud = dlg_clean.copy()
+        dlg_ghost_under_hud[18:68, 1198:1248] = (30, 145, 235)  # live top-right golden backpack icon
+        obs_hud_over_dlg = clf.classify(
+            dlg_ghost_under_hud,
+            [
+                OCRBox("64ms", (34, 67, 63, 28)),
+                OCRBox("莫白", (336, 456, 56, 32)),
+                OCRBox("UID: 104895187", (1124, 701, 116, 17)),
+            ],
+        )
+        self.assertEqual(obs_hud_over_dlg.state, GameState.MAIN_HUD_HOME)
 
 
 if __name__ == "__main__":

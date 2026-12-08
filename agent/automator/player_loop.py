@@ -263,51 +263,83 @@ class AutonomousPlayerAgent:
         prefer_keywords: Sequence[str] = (),
         max_dialogue_steps: int = 32,
     ) -> dict[str, Any]:
-        """Walk to `npc_name` via Map + Cyan Beacon and safely complete a quest conversation."""
-        _, _, cur_obs = engine.observe()
-        # If we are ALREADY inside an active dialogue with this NPC, continue it directly without re-navigating!
-        if cur_obs.state not in (GameState.DIALOGUE_TEXT, GameState.DIALOGUE_CHOICE):
-            nav = self.navigator.walk_to_target(engine, npc_name, open_dialogue=True)
-            if not nav.ok:
-                return {"ok": False, "npc": npc_name, "phase": nav.phase, "nav": nav.to_dict()}
+        """Walk to `npc_name` via Map + Cyan Beacon and safely complete a quest conversation.
+
+        Uses dialogue-ROI frame-diff + ghost-choice de-duplication so Android 12's un-cleared
+        background buffer never terminates a live conversation prematurely or clicks a ghost choice forever.
+        """
+        import cv2
+        import numpy as np
+
+        nav = self.navigator.walk_to_target(engine, npc_name, open_dialogue=True)
+        if not nav.ok:
+            return {"ok": False, "npc": npc_name, "phase": nav.phase, "nav": nav.to_dict()}
 
         chosen: list[str] = []
         avoid_shop_menus = ("房屋服务", "买东西", "卖东西", "商店")
+        prev_roi = None
+        stale_taps = 0
+        last_pill_sig = ""
+        same_pill_streak = 0
+
         for step in range(max(1, int(max_dialogue_steps))):
             frame, boxes, obs = engine.observe()
             skip_box = StateMachineEngine._find_tutorial_skip_box(boxes)
             if skip_box is not None:
                 engine.backend.click(*skip_box.center, post_delay=0.8)
+                stale_taps = 0
                 continue
             if obs.state == GameState.REWARD_POPUP:
                 engine.backend.click(640, 675, post_delay=0.7)
+                stale_taps = 0
                 continue
-            if obs.state in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR) and step >= 1:
-                return {"ok": True, "npc": npc_name, "phase": "completed", "chosen": chosen, "steps": step}
+
+            diff_val = 99.0
+            if frame is not None and getattr(frame, "ndim", 0) == 3 and frame.shape[0] >= 670 and frame.shape[1] >= 960:
+                roi = frame[510:670, 340:960]
+                if prev_roi is not None:
+                    diff_val = float(np.mean(cv2.absdiff(roi, prev_roi)))
+                prev_roi = roi.copy()
 
             pills = detect_dialogue_choice_pills(frame, boxes)
             if pills:
-                # Filter out non-quest shop/service menus unless explicitly requested in prefer_keywords
-                quest_pills = [
-                    p for p in pills
-                    if not any(m in p.text for m in avoid_shop_menus if not any(m[:2] in pk for pk in prefer_keywords))
-                ] or pills
-                picked = self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords)
-                if picked is None:
-                    safe = [
-                        p
-                        for p in quest_pills
-                        if not any(bad in p.text for bad in DANGEROUS_CHOICE_BLACKLIST)
-                    ]
-                    picked = safe[0] if safe else None
-                if picked is not None:
-                    chosen.append(picked.text.strip())
-                    engine.backend.click(*picked.center, post_delay=1.1)
-                    continue
-                exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来"))), None)
-                if exit_opt is not None:
-                    engine.backend.click(*exit_opt.center, post_delay=1.0)
-                    break
+                pill_sig = "|".join(p.text.strip()[:6] for p in pills)
+                if pill_sig == last_pill_sig:
+                    same_pill_streak += 1
+                else:
+                    last_pill_sig = pill_sig
+                    same_pill_streak = 0
+
+                # If identical choice pills persist for >= 2 taps, they are ghosted on Android 12 -> advance via center tap!
+                if same_pill_streak < 2:
+                    quest_pills = [
+                        p for p in pills
+                        if not any(m in p.text for m in avoid_shop_menus if not any(m[:2] in pk for pk in prefer_keywords))
+                    ] or pills
+                    picked = self.dialogue.choose_option(quest_pills, prefer_keywords=prefer_keywords)
+                    if picked is None:
+                        safe = [
+                            p
+                            for p in quest_pills
+                            if not any(bad in p.text for bad in DANGEROUS_CHOICE_BLACKLIST)
+                        ]
+                        picked = safe[0] if safe else None
+                    if picked is not None:
+                        chosen.append(picked.text.strip())
+                        engine.backend.click(*picked.center, post_delay=1.1)
+                        stale_taps = 0
+                        continue
+                    exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来", "下次再商量"))), None)
+                    if exit_opt is not None:
+                        engine.backend.click(*exit_opt.center, post_delay=1.0)
+                        break
+
+            if diff_val < 0.8:
+                stale_taps += 1
+                if stale_taps >= 3:
+                    return {"ok": True, "npc": npc_name, "phase": "completed", "chosen": chosen, "steps": step}
+            else:
+                stale_taps = 0
 
             engine.backend.click(640, 600, post_delay=0.95)
 
