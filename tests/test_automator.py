@@ -785,6 +785,13 @@ class GameplayFacilitiesTests(unittest.TestCase):
         )
         self.assertEqual(obs_events.state, GameState.ACTIVITY_CENTER)
 
+        # 17. Exiting MAP_OVERLAY to MAIN_HUD_HOME MUST use close button (press:menu), NOT click_text:回自己家!
+        map_path = build_default_state_graph().find_path(
+            GameState.MAP_OVERLAY, GameState.MAIN_HUD_HOME, capabilities=describe_transport("adb_touch")
+        )
+        self.assertIsNotNone(map_path)
+        self.assertEqual(map_path[0].action, "press:menu")
+
 
 if __name__ == "__main__":
     unittest.main()

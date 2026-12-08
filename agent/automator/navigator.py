@@ -241,9 +241,10 @@ class MapBeaconNavigator:
         elif not already_tracking:
             engine.backend.click(*MAP_FIND_BTN, post_delay=1.0)
 
-        engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
+        nav_back = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=5)
         return {
-            "ok": True,
+            "ok": nav_back.ok,
+            "reason": "" if nav_back.ok else f"cannot_close_map:{nav_back.reason}",
             "category": matched_cat,
             "portrait_x": matched_x,
             "player_xy": list(player_xy) if player_xy else None,
@@ -327,7 +328,9 @@ class MapBeaconNavigator:
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
                 if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
-                    engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=3)
+                    nav_fix = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
+                    if not nav_fix.ok:
+                        break
                     frame, boxes, obs = engine.observe()
                 pills = detect_dark_interact_pills(frame, boxes)
                 hit = next((p for p in pills if target_name in p.text), None)

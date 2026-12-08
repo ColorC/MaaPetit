@@ -119,9 +119,8 @@ def build_default_state_graph() -> StateGraph:
         TransitionEdge(GameState.HOMESTEAD_TERRAIN_MODE, GameState.MAIN_HUD_HOME, "click:1214,46", "click_ui", 1, "退出地形改造回主界面"),
     ])
 
-    # Map teleports between major worlds
+    # Map teleports between major worlds (closing Map back to Home HUD uses closeable_pages `press:menu` / `click:1214,46`)
     edges.extend([
-        TransitionEdge(GameState.MAP_OVERLAY, GameState.MAIN_HUD_HOME, "click_text:回自己家", "click_ui", 2, "地图传送回自己家"),
         TransitionEdge(GameState.MAP_OVERLAY, GameState.MAIN_HUD_BAZAAR, "click_text:星空街市", "click_ui", 2, "地图传送至星空街市"),
         TransitionEdge(GameState.MAP_OVERLAY, GameState.CROP_MARKET, "click_text:格连商店", "click_ui", 2, "传送前往格连菜市"),
     ])
