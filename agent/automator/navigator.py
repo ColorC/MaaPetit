@@ -377,11 +377,17 @@ class MapBeaconNavigator:
 
         dx_sign = 1.0
         dy_sign = 1.0
-        last_move: tuple[float, float] = (0.0, 1.0)
+        # If Map shows target is far SOUTH of player at start (`ty - py > 60`), initialize dy_sign = -1.0
+        # so off-screen clamped targets behind us walk straight South with full 2.2s strides until `N米` appears!
+        p0, t0 = init_loc.get("player_xy"), init_loc.get("target_xy")
+        if p0 and t0 and (t0[1] - p0[1]) > 60:
+            dy_sign = -1.0
+        last_move: tuple[float, float] = (0.0, dy_sign)
         prev_dist_m: int | None = None
         prev_bcn_xy: tuple[int, int] | None = None
         no_progress_streak = 0
         static_clamp_streak = 0
+        clamp_flipped_once = False
         overshoot_level = 0
         flip_toggle = 0
 
@@ -441,16 +447,19 @@ class MapBeaconNavigator:
                     else:
                         no_progress_streak = 0
                 elif cur_dist_m is None and bcn is not None:
-                    # Off-screen targets behind the camera clamp to bottom edge (y>=565) with no `N米` text!
+                    # Off-screen targets behind the camera clamp to bottom edge (y>=565) with no `N米` text.
+                    # Allow up to 5 full strides before flipping once (25m+ cross-island approach takes ~5 strides!).
                     clamped_or_stuck = bcn[1] >= 565 or (
                         prev_bcn_xy is not None and math.hypot(bcn[0] - prev_bcn_xy[0], bcn[1] - prev_bcn_xy[1]) < 45
                     )
                     if clamped_or_stuck:
                         static_clamp_streak += 1
-                        if static_clamp_streak == 2:
+                        if static_clamp_streak == 5 and not clamp_flipped_once:
                             dy_sign *= -1.0
+                            clamp_flipped_once = True
+                            static_clamp_streak = 0
                             step_info["flipped_signs_on_clamp"] = [dx_sign, dy_sign]
-                        elif static_clamp_streak >= 4:
+                        elif static_clamp_streak >= 6:
                             no_progress_streak = 2  # trigger perpendicular obstacle bypass
                             static_clamp_streak = 0
                     else:
@@ -496,12 +505,15 @@ class MapBeaconNavigator:
                         else:
                             dur = 0.56
                     else:
-                        # Binary-search step halving when beacon flips across screen center X (overshoot!)
-                        if old_bcn_xy is not None and ((old_bcn_xy[0] - 640.0) * (bcn[0] - 640.0) < -4000.0):
-                            overshoot_level = min(3, overshoot_level + 1)
+                        # Long 2.2s stride while clamped at bottom edge (`y>=565`), binary-search halving on X overshoot
+                        if bcn[1] >= 565:
+                            dur = 2.20
                         else:
-                            overshoot_level = max(0, overshoot_level - 1)
-                        dur = (1.25, 0.78, 0.56, 0.44)[overshoot_level]
+                            if old_bcn_xy is not None and ((old_bcn_xy[0] - 640.0) * (bcn[0] - 640.0) < -4000.0):
+                                overshoot_level = min(3, overshoot_level + 1)
+                            else:
+                                overshoot_level = max(0, overshoot_level - 1)
+                            dur = (1.25, 0.78, 0.56, 0.44)[overshoot_level]
                     engine.backend.move_3d(mx, my, duration_s=dur)
                     step_info["action"] = f"homing({mx:.1f},{my:.1f},m={cur_dist_m},dur={dur:.2f})"
                 else:
