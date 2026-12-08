@@ -84,8 +84,26 @@ def detect_cyan_beacon(
     prev_frame: np.ndarray | None = None,
     *,
     roi: tuple[int, int, int, int] = BEACON_ROI,
+    boxes: Sequence[OCRBox] | None = None,
 ) -> tuple[int, int, str] | None:
-    """Locate the live 3D cyan waypoint beacon `(x, y, mode)` using HSV + frame-diff + blob filter."""
+    """Locate the live 3D waypoint beacon `(x, y, mode)` via `N米` OCR anchor + HSV cyan blob filter."""
+    # Priority 1: Live `N米` distance readout printed directly underneath the tracked target's 3D beacon
+    # (100% immune to unrelated sky/quest cyan pins elsewhere on screen!).
+    if boxes:
+        dist_boxes = [
+            b
+            for b in boxes
+            if "米" in b.text
+            and any(ch.isdigit() for ch in b.text)
+            and (b.box == (0, 0, 0, 0) or b.in_roi((180, 110, 1020, 580)))
+        ]
+        if dist_boxes:
+            # Prefer clean single-label boxes ("9米") over smeared trails ("9米米9米"), then smallest area
+            dist_boxes.sort(key=lambda b: (b.text.count("米"), b.w * b.h))
+            best_b = dist_boxes[0]
+            if best_b.box != (0, 0, 0, 0):
+                return (best_b.center[0], max(95, best_b.y - 24), "dist_anchor")
+
     if frame is None or frame.ndim != 3:
         return None
     x0, y0, x1, y1 = roi
@@ -294,26 +312,28 @@ class MapBeaconNavigator:
         detour_sign = 1
         locked_pill: OCRBox | None = existing[0] if existing else None
 
-        # Stage 1: Calibrated Pure-Black Map GPS approach (165px floating swipe = ~285 map_px/s -> lands within ~1.5m!)
-        map_px_per_sec = 285.0
+        # Stage 1: Calibrated Pure-Black Map GPS approach.
+        # Empirical 165px floating-joystick physics: ~0.38s startup dead-time + ~480 map_px/s cruise speed.
+        # (`dur <= 0.35s` moves ~0px; `dur = 0.38 + dist_map / 480.0` lands within ~1.5m without leap-frogging!)
+        startup_dead_s = 0.38
+        cruise_px_per_sec = 480.0
         if locked_pill is None and init_loc.get("player_xy") and init_loc.get("target_xy"):
             pxy, txy = init_loc["player_xy"], init_loc["target_xy"]
             prev_pxy: list[int] | None = None
             for gps_leg in range(1, 9):
                 dist_map = math.hypot(txy[0] - pxy[0], txy[1] - pxy[1])
-                if dist_map <= 20.0:
+                if dist_map <= 18.0:
                     break
                 mdx = txy[0] - pxy[0]
                 mdy = -(txy[1] - pxy[1])
                 if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 16.0:
                     # Wide perpendicular bypass to clear buildings / campsite tents / ponds
-                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.0)
-                    engine.backend.move_3d(mdx, mdy, duration_s=0.55)
+                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=0.95)
+                    engine.backend.move_3d(mdx, mdy, duration_s=0.68)
                     detour_sign *= -1
                     trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": "gps_detour"})
                 else:
-                    # Conservative 0.80x gain prevents leap-frogging past the target NPC!
-                    dur = max(0.12, min(1.8, (dist_map / map_px_per_sec) * 0.80))
+                    dur = max(0.44, min(1.85, startup_dead_s + (dist_map / cruise_px_per_sec) * 0.85))
                     engine.backend.move_3d(mdx, mdy, duration_s=dur)
                     trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": f"gps_walk({mdx},{mdy},dur={dur:.2f})"})
                 engine.backend.sleep(0.35)
@@ -349,7 +369,7 @@ class MapBeaconNavigator:
                     break
 
                 cur_dist_m = extract_beacon_distance_m(boxes)
-                bcn = detect_cyan_beacon(frame, prev_frame)
+                bcn = detect_cyan_beacon(frame, prev_frame, boxes=boxes)
                 step_info: dict[str, Any] = {
                     "step": step,
                     "beacon": list(bcn) if bcn else None,
@@ -402,9 +422,9 @@ class MapBeaconNavigator:
                         mdy = -(txy[1] - pxy[1])
                         d_map = math.hypot(mdx, mdy)
                         if stall_count >= 2 and d_map > 25:
-                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.0)
+                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=0.95)
                             detour_sign *= -1
-                        dur = max(0.12, min(1.4, (d_map / map_px_per_sec) * 0.78))
+                        dur = max(0.44, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.82))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
                         step_info["action"] = f"map_gps_refresh({mdx},{mdy},dur={dur:.2f})"
                     else:
@@ -419,9 +439,9 @@ class MapBeaconNavigator:
                     dx = bx - 640
                     dy = -(by - 385)
                     dist = math.hypot(dx, dy)
-                    dur = max(0.12, min(0.42, dist / 720.0))
+                    dur = max(0.44, min(0.75, startup_dead_s + dist / 1400.0))
                     if cur_dist_m is not None and cur_dist_m <= 5:
-                        dur = min(dur, 0.16)
+                        dur = min(dur, 0.46)
                     engine.backend.move_3d(dx, dy, duration_s=dur)
                     if dist > 1.0:
                         last_servo_dir = (dx / dist, dy / dist)
@@ -433,11 +453,11 @@ class MapBeaconNavigator:
                     if pxy and txy:
                         mdx = txy[0] - pxy[0]
                         mdy = -(txy[1] - pxy[1])
-                        dur = max(0.12, min(1.4, (math.hypot(mdx, mdy) / map_px_per_sec) * 0.78))
+                        dur = max(0.44, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.82))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
                         step_info["action"] = f"map_gps({mdx},{mdy},dur={dur:.2f})"
                     else:
-                        engine.backend.move_3d(0.7, 0.7, duration_s=0.30)
+                        engine.backend.move_3d(0.7, 0.7, duration_s=0.52)
                         step_info["action"] = "probe_ne"
                     steps_since_map_wipe = 0
                     last_servo_dir = None

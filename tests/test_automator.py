@@ -809,6 +809,17 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertIsNone(extract_beacon_distance_m([OCRBox("9米米米米0米", (750, 540, 120, 22))]))
         self.assertEqual(extract_beacon_distance_m([OCRBox("9米米米米", (750, 540, 120, 22)), OCRBox("11米", (830, 140, 42, 20))]), 11)
 
+        # 20. `N米` distance-anchored beacon overrides unrelated big cyan sky/quest pins!
+        sky_pin_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        sky_pin_frame[95:145, 680:730] = (235, 220, 40)  # huge cyan sky pin at top (no N米)
+        bcn_anchor = detect_cyan_beacon(
+            sky_pin_frame,
+            boxes=[OCRBox("9米", (660, 515, 40, 24))],
+        )
+        self.assertIsNotNone(bcn_anchor)
+        self.assertEqual(bcn_anchor[2], "dist_anchor")
+        self.assertEqual((bcn_anchor[0], bcn_anchor[1]), (680, 491))
+
 
 if __name__ == "__main__":
     unittest.main()
