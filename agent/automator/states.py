@@ -313,13 +313,15 @@ def detect_dark_interact_pills(
             continue
         if frame is not None and frame.ndim == 3 and b.box != (0, 0, 0, 0):
             cx, cy = b.center
-            px0, py0 = max(0, b.x - 30), max(0, cy - 16)
-            px1, py1 = min(frame.shape[1], b.x + b.w + 30), min(frame.shape[0], cy + 16)
+            # Interact pills are ~235px wide extending right of the label text; sample rightward so
+            # ambient cream speech bubbles overlapping the left edge never mask the dark pill body.
+            px0, py0 = max(0, b.x - 16), max(0, cy - 16)
+            px1, py1 = min(frame.shape[1], b.x + b.w + 105), min(frame.shape[0], cy + 16)
             patch = frame[py0:py1, px0:px1]
             if patch.size > 0:
                 gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
                 dark_ratio = float(np.mean((gray >= 18) & (gray <= 92)))
-                if dark_ratio < 0.28:
+                if dark_ratio < 0.24:
                     continue
         hits.append(b)
     return hits

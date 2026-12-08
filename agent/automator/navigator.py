@@ -375,13 +375,30 @@ class MapBeaconNavigator:
                 else:
                     break
 
-        # Stage 2: Close-range Cyan 3D Beacon + Map-GPS micro-convergence
-        # Keeps `stall_count` persistent across Map wipes so physical obstacles (campfires/tents/fences)
-        # ALWAYS trigger a wide perpendicular bypass instead of repeating the same blocked vector!
+        # Stage 2: Close-range Arrival Convergence (clean single-shot `N米` homing + expanding 3D spiral sweep).
+        # Never chases smeared multi-frame ghost text (`122米`/`212米`); sweeps the ~12m x 12m arrival zone
+        # systematically around campfires/tables/fences until the dark `[Target]` interact pill locks!
         if locked_pill is None:
-            steps_since_map_wipe = 0
-            last_servo_dir: tuple[float, float] | None = None
-            last_map_dist: float | None = None
+            spiral_dirs: tuple[tuple[float, float], ...] = (
+                (0.0, 1.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, -1.0),
+                (-1.0, 0.0),
+                (-1.0, 0.0),
+                (0.0, 1.0),
+                (0.0, 1.0),
+                (0.0, 1.0),
+                (1.0, 0.0),
+                (1.0, 0.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, -1.0),
+                (0.0, -1.0),
+                (0.0, -1.0),
+            )
+            spiral_idx = 0
+            clean_frame_fresh = True
             for step in range(1, max(1, int(max_steps)) + 1):
                 if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
                     nav_fix = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
@@ -396,112 +413,65 @@ class MapBeaconNavigator:
                     break
 
                 cur_dist_m = extract_beacon_distance_m(boxes)
-                bcn = detect_cyan_beacon(frame, prev_frame, boxes=boxes)
+                # Ignore impossible planet-wide OCR smear artifacts (> 80m)
+                if cur_dist_m is not None and cur_dist_m > 80:
+                    cur_dist_m = None
+                bcn = detect_cyan_beacon(frame, None, boxes=boxes) if clean_frame_fresh else None
                 step_info: dict[str, Any] = {
                     "step": step,
                     "beacon": list(bcn) if bcn else None,
                     "dist_m": cur_dist_m,
                 }
 
-                # Reject sudden 180-degree ghost-trail jumps when we just took a servo step
-                if bcn is not None and bcn[2] != "dist_anchor" and steps_since_map_wipe > 0 and last_servo_dir is not None:
-                    cand_dx, cand_dy = bcn[0] - 640, -(bcn[1] - 385)
-                    cand_mag = math.hypot(cand_dx, cand_dy)
-                    if cand_mag > 1.0:
-                        dot = (cand_dx / cand_mag) * last_servo_dir[0] + (cand_dy / cand_mag) * last_servo_dir[1]
-                        if dot < -0.35 and (cur_dist_m is None or cur_dist_m > 3):
-                            bcn = None
-                            steps_since_map_wipe = 3
-
-                # Check real progress via meter readout OR beacon motion (< 28px = stuck on obstacle!)
-                stalled_by_meters = (
-                    cur_dist_m is not None
-                    and last_dist_m is not None
-                    and cur_dist_m >= last_dist_m
-                )
-                stalled_by_px = (
-                    bcn is not None
-                    and last_beacon is not None
-                    and math.hypot(bcn[0] - last_beacon[0], bcn[1] - last_beacon[1]) < 28
-                )
-                if stalled_by_meters or stalled_by_px:
-                    stall_count += 1
-                else:
-                    stall_count = max(0, stall_count - 1)
-                if cur_dist_m is not None:
-                    last_dist_m = cur_dist_m
-                if bcn is not None:
-                    last_beacon = (bcn[0], bcn[1])
-
-                if stall_count >= 2:
-                    # Physical obstacle right ahead (campfire/tent/table/fence) -> WIDE perpendicular bypass + forward!
-                    dx_base = (bcn[0] - 640) if bcn else 1.0
-                    dy_base = (-(bcn[1] - 385)) if bcn else 0.0
-                    engine.backend.move_3d(-dy_base * detour_sign, dx_base * detour_sign, duration_s=1.05)
-                    engine.backend.move_3d(dx_base, dy_base, duration_s=0.72)
-                    detour_sign *= -1
-                    stall_count = 0
-                    steps_since_map_wipe = 0
-                    last_servo_dir = None
-                    prev_frame = None
-                    step_info["action"] = f"wide_obstacle_bypass(sign={-detour_sign})"
-                elif steps_since_map_wipe >= 3:
-                    # Periodic pure-black Map wipe + exact avatar GPS check
-                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                    pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
-                    if pxy and txy:
-                        mdx = txy[0] - pxy[0]
-                        mdy = -(txy[1] - pxy[1])
-                        d_map = math.hypot(mdx, mdy)
-                        if last_map_dist is not None and d_map >= last_map_dist - 15.0:
-                            # Did not close distance across full cycle -> obstacle bypass!
-                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.05)
-                            engine.backend.move_3d(mdx, mdy, duration_s=0.72)
-                            detour_sign *= -1
-                            step_info["action"] = f"map_stalled_bypass(d={d_map:.1f})"
-                        else:
+                # If we just came off a clean pure-black Map frame and see a genuine single `N米` beacon (<= 35m),
+                # take ONE clean homing step directly toward it before sweeping the spiral!
+                if clean_frame_fresh and bcn is not None and bcn[2] == "dist_anchor" and cur_dist_m is not None and cur_dist_m <= 35:
+                    dx = bcn[0] - 640
+                    dy = -(bcn[1] - 385)
+                    dur = max(0.46, min(0.76, startup_dead_s + cur_dist_m * 0.025))
+                    engine.backend.move_3d(dx, dy, duration_s=dur)
+                    clean_frame_fresh = False
+                    step_info["action"] = f"clean_homing({dx},{dy},m={cur_dist_m},dur={dur:.2f})"
+                elif spiral_idx < len(spiral_dirs):
+                    sdx, sdy = spiral_dirs[spiral_idx]
+                    spiral_idx += 1
+                    # Every 6 spiral steps, refresh exact pure-black Map GPS in case target is still > 35 map_px away
+                    if spiral_idx % 6 == 0:
+                        re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+                        pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
+                        clean_frame_fresh = True
+                        if pxy and txy and math.hypot(txy[0] - pxy[0], txy[1] - pxy[1]) > 35.0:
+                            mdx = txy[0] - pxy[0]
+                            mdy = -(txy[1] - pxy[1])
+                            d_map = math.hypot(mdx, mdy)
                             dur = max(0.46, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.82))
                             engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                            step_info["action"] = f"map_gps_refresh({mdx},{mdy},dur={dur:.2f})"
-                        last_map_dist = d_map
+                            step_info["action"] = f"reanchor_gps({mdx},{mdy},d={d_map:.1f},dur={dur:.2f})"
+                            step_info["map_refresh"] = {"player_xy": pxy, "target_xy": txy}
+                            spiral_idx = 0
+                        else:
+                            engine.backend.move_3d(sdx, sdy, duration_s=0.52)
+                            step_info["action"] = f"spiral_after_wipe({sdx},{sdy})"
                     else:
-                        step_info["action"] = "map_wipe_only"
-                    step_info["map_refresh"] = {"player_xy": pxy, "target_xy": txy}
-                    steps_since_map_wipe = 0
-                    last_servo_dir = None
-                    prev_frame = None
-                elif bcn is not None:
-                    bx, by, _mode = bcn
-                    dx = bx - 640
-                    dy = -(by - 385)
-                    dist = math.hypot(dx, dy)
-                    dur = max(0.50, min(0.85, startup_dead_s + dist / 900.0))
-                    if cur_dist_m is not None and cur_dist_m <= 5:
-                        dur = min(dur, 0.48)
-                    engine.backend.move_3d(dx, dy, duration_s=dur)
-                    if dist > 1.0:
-                        last_servo_dir = (dx / dist, dy / dist)
-                    steps_since_map_wipe += 1
-                    step_info["action"] = f"servo({dx},{dy},dur={dur:.2f})"
+                        engine.backend.move_3d(sdx, sdy, duration_s=0.52)
+                        clean_frame_fresh = False
+                        step_info["action"] = f"spiral({sdx},{sdy},idx={spiral_idx})"
                 else:
-                    loc = self.locate_and_track_on_map(engine, target_name, category=category)
-                    pxy, txy = loc.get("player_xy"), loc.get("target_xy")
+                    re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
+                    pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
+                    clean_frame_fresh = True
+                    spiral_idx = 0
                     if pxy and txy:
                         mdx = txy[0] - pxy[0]
                         mdy = -(txy[1] - pxy[1])
                         dur = max(0.46, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.82))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                        step_info["action"] = f"map_gps({mdx},{mdy},dur={dur:.2f})"
+                        step_info["action"] = f"reanchor_gps({mdx},{mdy},dur={dur:.2f})"
                     else:
-                        engine.backend.move_3d(0.7, 0.7, duration_s=0.55)
-                        step_info["action"] = "probe_ne"
-                    steps_since_map_wipe = 0
-                    last_servo_dir = None
-                    prev_frame = None
+                        step_info["action"] = "reanchor_wipe"
 
                 trace.append(step_info)
-                engine.backend.sleep(0.30)
-                prev_frame = frame if step_info["action"].startswith("servo") else None
+                engine.backend.sleep(0.28)
                 frame, boxes, obs = engine.observe()
 
         if locked_pill is None:
