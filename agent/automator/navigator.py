@@ -139,21 +139,44 @@ def detect_cyan_beacon(
 def extract_map_pins(
     boxes: Sequence[OCRBox],
     target_name: str,
+    *,
+    frame: np.ndarray | None = None,
 ) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
-    """Return `(player_xy, target_xy)` from live `MAP_OVERLAY` OCR boxes."""
-    player_boxes = [
+    """Return `(player_xy, target_xy)` from live `MAP_OVERLAY` OCR boxes.
+
+    Note: The Map renders TWO `"Oxyoda"` labels on the black canvas:
+      - Player Avatar: softer grey (`p95_gray <= 190`, moves with player)
+      - Player House: bright white (`p95_gray > 195`, stationary near bottom)
+    We strictly filter out bright-white House labels when `frame` is provided and keep `60 <= y < 460`
+    so the stationary House pin NEVER hijacks live avatar GPS!
+    """
+    raw_player = [
         b
         for b in boxes
-        if b.text.strip() == "Oxyoda" and (b.box == (0, 0, 0, 0) or (60 <= b.y < 495))
+        if b.text.strip() == "Oxyoda" and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460))
     ]
+    if frame is not None and frame.ndim == 3 and len(raw_player) >= 1:
+        avatar_only: list[OCRBox] = []
+        for b in raw_player:
+            if b.box == (0, 0, 0, 0):
+                avatar_only.append(b)
+                continue
+            x0, y0 = max(0, b.x), max(0, b.y)
+            x1, y1 = min(frame.shape[1], b.x + b.w), min(frame.shape[0], b.y + b.h)
+            patch = frame[y0:y1, x0:x1]
+            if patch.size > 0:
+                p95 = float(np.percentile(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY), 95))
+                if p95 <= 195.0:
+                    avatar_only.append(b)
+        if avatar_only:
+            raw_player = avatar_only
+    raw_player.sort(key=lambda item: item.y)
     target_boxes = [
         b
         for b in boxes
-        if target_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 495 and b.x < 950))
+        if target_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460 and b.x < 950))
     ]
-    # If both avatar & house labels appear above y=495, pick the one higher on the map canvas
-    player_boxes.sort(key=lambda item: item.y)
-    player_xy = player_boxes[0].center if player_boxes else None
+    player_xy = raw_player[0].center if raw_player else None
     target_xy = (target_boxes[0].center[0], target_boxes[0].center[1] + 34) if target_boxes else None
     return player_xy, target_xy
 
@@ -218,6 +241,7 @@ class MapBeaconNavigator:
         categories_to_try = [category] + [c for c in ("友邻", "设施", "房屋") if c != category]
         matched_x: int | None = None
         matched_cat = category
+        last_frame: np.ndarray | None = None
         last_boxes: list[OCRBox] = []
 
         for cat in categories_to_try:
@@ -235,7 +259,8 @@ class MapBeaconNavigator:
 
             for px in candidate_xs:
                 engine.backend.click(px, MAP_PORTRAIT_Y, post_delay=0.6)
-                _, boxes, _ = engine.observe()
+                c_frame, boxes, _ = engine.observe()
+                last_frame = c_frame
                 last_boxes = boxes
                 if self._matches_card(boxes, target_name):
                     matched_x = px
@@ -249,7 +274,7 @@ class MapBeaconNavigator:
             engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
             return {"ok": False, "reason": f"target_not_found_on_map:{target_name}"}
 
-        player_xy, target_xy = extract_map_pins(last_boxes, target_name)
+        player_xy, target_xy = extract_map_pins(last_boxes, target_name, frame=last_frame)
 
         find_box = next(
             (b for b in last_boxes if b.text.strip() == "寻找" and (b.box == (0, 0, 0, 0) or b.x >= 950)),
@@ -351,10 +376,12 @@ class MapBeaconNavigator:
                     break
 
         # Stage 2: Close-range Cyan 3D Beacon + Map-GPS micro-convergence
-        # Refreshes pure-black Map every 2 steps so ghost cyan trails NEVER pull Oxyoda backwards!
+        # Keeps `stall_count` persistent across Map wipes so physical obstacles (campfires/tents/fences)
+        # ALWAYS trigger a wide perpendicular bypass instead of repeating the same blocked vector!
         if locked_pill is None:
             steps_since_map_wipe = 0
             last_servo_dir: tuple[float, float] | None = None
+            last_map_dist: float | None = None
             for step in range(1, max(1, int(max_steps)) + 1):
                 if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
                     nav_fix = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
@@ -377,17 +404,16 @@ class MapBeaconNavigator:
                 }
 
                 # Reject sudden 180-degree ghost-trail jumps when we just took a servo step
-                if bcn is not None and steps_since_map_wipe > 0 and last_servo_dir is not None:
+                if bcn is not None and bcn[2] != "dist_anchor" and steps_since_map_wipe > 0 and last_servo_dir is not None:
                     cand_dx, cand_dy = bcn[0] - 640, -(bcn[1] - 385)
                     cand_mag = math.hypot(cand_dx, cand_dy)
                     if cand_mag > 1.0:
                         dot = (cand_dx / cand_mag) * last_servo_dir[0] + (cand_dy / cand_mag) * last_servo_dir[1]
                         if dot < -0.35 and (cur_dist_m is None or cur_dist_m > 3):
-                            # Smear/trail artifact behind us -> force clean black Map refresh instead of walking backwards!
                             bcn = None
-                            steps_since_map_wipe = 2
+                            steps_since_map_wipe = 3
 
-                # Check real progress via meter readout OR beacon motion
+                # Check real progress via meter readout OR beacon motion (< 28px = stuck on obstacle!)
                 stalled_by_meters = (
                     cur_dist_m is not None
                     and last_dist_m is not None
@@ -396,41 +422,51 @@ class MapBeaconNavigator:
                 stalled_by_px = (
                     bcn is not None
                     and last_beacon is not None
-                    and math.hypot(bcn[0] - last_beacon[0], bcn[1] - last_beacon[1]) < 12
+                    and math.hypot(bcn[0] - last_beacon[0], bcn[1] - last_beacon[1]) < 28
                 )
                 if stalled_by_meters or stalled_by_px:
                     stall_count += 1
                 else:
-                    stall_count = 0
+                    stall_count = max(0, stall_count - 1)
                 if cur_dist_m is not None:
                     last_dist_m = cur_dist_m
                 if bcn is not None:
                     last_beacon = (bcn[0], bcn[1])
 
-                if stall_count >= 2 or steps_since_map_wipe >= 2:
-                    # Refresh exact pure-black Map GPS (wipes any accumulated cyan trails AND re-aims cleanly!)
+                if stall_count >= 2:
+                    # Physical obstacle right ahead (campfire/tent/table/fence) -> WIDE perpendicular bypass + forward!
+                    dx_base = (bcn[0] - 640) if bcn else 1.0
+                    dy_base = (-(bcn[1] - 385)) if bcn else 0.0
+                    engine.backend.move_3d(-dy_base * detour_sign, dx_base * detour_sign, duration_s=1.05)
+                    engine.backend.move_3d(dx_base, dy_base, duration_s=0.72)
+                    detour_sign *= -1
+                    stall_count = 0
+                    steps_since_map_wipe = 0
+                    last_servo_dir = None
+                    prev_frame = None
+                    step_info["action"] = f"wide_obstacle_bypass(sign={-detour_sign})"
+                elif steps_since_map_wipe >= 3:
+                    # Periodic pure-black Map wipe + exact avatar GPS check
                     re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
                     pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
-                    if stall_count >= 2 and (not pxy or not txy):
-                        dx_base = (bcn[0] - 640) if bcn else 1.0
-                        dy_base = (-(bcn[1] - 385)) if bcn else 0.0
-                        engine.backend.move_3d(-dy_base * detour_sign, dx_base * detour_sign, duration_s=1.8)
-                        detour_sign *= -1
-                        step_info["action"] = "detour_and_map_refresh"
-                    elif pxy and txy:
+                    if pxy and txy:
                         mdx = txy[0] - pxy[0]
                         mdy = -(txy[1] - pxy[1])
                         d_map = math.hypot(mdx, mdy)
-                        if stall_count >= 2 and d_map > 25:
-                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=0.95)
+                        if last_map_dist is not None and d_map >= last_map_dist - 15.0:
+                            # Did not close distance across full cycle -> obstacle bypass!
+                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.05)
+                            engine.backend.move_3d(mdx, mdy, duration_s=0.72)
                             detour_sign *= -1
-                        dur = max(0.44, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.82))
-                        engine.backend.move_3d(mdx, mdy, duration_s=dur)
-                        step_info["action"] = f"map_gps_refresh({mdx},{mdy},dur={dur:.2f})"
+                            step_info["action"] = f"map_stalled_bypass(d={d_map:.1f})"
+                        else:
+                            dur = max(0.46, min(1.5, startup_dead_s + (d_map / cruise_px_per_sec) * 0.82))
+                            engine.backend.move_3d(mdx, mdy, duration_s=dur)
+                            step_info["action"] = f"map_gps_refresh({mdx},{mdy},dur={dur:.2f})"
+                        last_map_dist = d_map
                     else:
                         step_info["action"] = "map_wipe_only"
                     step_info["map_refresh"] = {"player_xy": pxy, "target_xy": txy}
-                    stall_count = 0
                     steps_since_map_wipe = 0
                     last_servo_dir = None
                     prev_frame = None
@@ -439,9 +475,9 @@ class MapBeaconNavigator:
                     dx = bx - 640
                     dy = -(by - 385)
                     dist = math.hypot(dx, dy)
-                    dur = max(0.44, min(0.75, startup_dead_s + dist / 1400.0))
+                    dur = max(0.50, min(0.85, startup_dead_s + dist / 900.0))
                     if cur_dist_m is not None and cur_dist_m <= 5:
-                        dur = min(dur, 0.46)
+                        dur = min(dur, 0.48)
                     engine.backend.move_3d(dx, dy, duration_s=dur)
                     if dist > 1.0:
                         last_servo_dir = (dx / dist, dy / dist)
@@ -453,11 +489,11 @@ class MapBeaconNavigator:
                     if pxy and txy:
                         mdx = txy[0] - pxy[0]
                         mdy = -(txy[1] - pxy[1])
-                        dur = max(0.44, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.82))
+                        dur = max(0.46, min(1.5, startup_dead_s + (math.hypot(mdx, mdy) / cruise_px_per_sec) * 0.82))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
                         step_info["action"] = f"map_gps({mdx},{mdy},dur={dur:.2f})"
                     else:
-                        engine.backend.move_3d(0.7, 0.7, duration_s=0.52)
+                        engine.backend.move_3d(0.7, 0.7, duration_s=0.55)
                         step_info["action"] = "probe_ne"
                     steps_since_map_wipe = 0
                     last_servo_dir = None
