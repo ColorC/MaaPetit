@@ -321,14 +321,14 @@ class AdbTouchBackend(InputBackend):
             return True
         nx, ny = dx / mag, dy / mag
         cx, cy = ADB_JOYSTICK_CENTER
-        # Start partially deflected toward direction and drag slightly past rim so fixed joystick
-        # holds full movement speed across the entire duration; post_swipe is 100% reliable on
-        # MuMu EmulatorExtras (unlike raw post_touch_down which returns ret=3).
-        sx = int(round(cx + nx * ADB_JOYSTICK_RADIUS * 0.55))
-        sy = int(round(cy - ny * ADB_JOYSTICK_RADIUS * 0.55))
-        tx = int(round(cx + nx * ADB_JOYSTICK_RADIUS * 1.05))
-        ty = int(round(cy - ny * ADB_JOYSTICK_RADIUS * 1.05))  # screen Y goes downward
-        dur_ms = max(180, int(round(duration_s * 1000)))
+        # Virtual joystick on Android 《星布谷地》 is floating (re-anchors its origin at touch-down!).
+        # Dragging a full 165px from (cx, cy) exits the ~25px deadzone within the first ~15% of the swipe
+        # so short (0.3s) and long (2.0s) moves both produce crisp, linear 3D displacement.
+        drag_px = 165.0
+        sx, sy = int(cx), int(cy)
+        tx = int(max(40, min(580, round(cx + nx * drag_px))))
+        ty = int(max(220, min(690, round(cy - ny * drag_px))))  # screen Y goes downward
+        dur_ms = max(220, int(round(duration_s * 1000)))
         if sprint:
             sp = self._key_points.get("sprint")
             if sp is not None:

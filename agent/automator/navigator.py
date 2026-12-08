@@ -126,13 +126,15 @@ def extract_map_pins(
     player_boxes = [
         b
         for b in boxes
-        if b.text.strip() == "Oxyoda" and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460))
+        if b.text.strip() == "Oxyoda" and (b.box == (0, 0, 0, 0) or (60 <= b.y < 495))
     ]
     target_boxes = [
         b
         for b in boxes
-        if target_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460 and b.x < 950))
+        if target_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 495 and b.x < 950))
     ]
+    # If both avatar & house labels appear above y=495, pick the one higher on the map canvas
+    player_boxes.sort(key=lambda item: item.y)
     player_xy = player_boxes[0].center if player_boxes else None
     target_xy = (target_boxes[0].center[0], target_boxes[0].center[1] + 34) if target_boxes else None
     return player_xy, target_xy
@@ -303,14 +305,15 @@ class MapBeaconNavigator:
                     break
                 mdx = txy[0] - pxy[0]
                 mdy = -(txy[1] - pxy[1])
-                if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 16.0:
-                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.4)
-                    engine.backend.move_3d(mdx, mdy, duration_s=0.7)
+                if prev_pxy and math.hypot(pxy[0] - prev_pxy[0], pxy[1] - prev_pxy[1]) < 18.0:
+                    # Wide perpendicular bypass to clear buildings / campsite tents / ponds
+                    engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.8)
+                    engine.backend.move_3d(mdx, mdy, duration_s=1.0)
                     detour_sign *= -1
                     trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": "gps_detour"})
                 else:
-                    # Slight conservative damping (0.9x) prevents overshooting the target on final approach
-                    dur = max(0.18, min(2.4, (dist_map / map_px_per_sec) * 0.92))
+                    # Slight conservative damping prevents overshooting the target on final approach
+                    dur = max(0.25, min(2.2, (dist_map / map_px_per_sec) * 0.85))
                     engine.backend.move_3d(mdx, mdy, duration_s=dur)
                     trace.append({"gps_leg": gps_leg, "dist_map": round(dist_map, 1), "action": f"gps_walk({mdx},{mdy},dur={dur:.2f})"})
                 engine.backend.sleep(0.35)
@@ -327,9 +330,11 @@ class MapBeaconNavigator:
                 else:
                     break
 
-        # Stage 2: Close-range Cyan 3D Beacon + Meter-Distance micro-convergence (refreshes black Map every 3 steps)
+        # Stage 2: Close-range Cyan 3D Beacon + Map-GPS micro-convergence
+        # Refreshes pure-black Map every 2 steps so ghost cyan trails NEVER pull Oxyoda backwards!
         if locked_pill is None:
             steps_since_map_wipe = 0
+            last_servo_dir: tuple[float, float] | None = None
             for step in range(1, max(1, int(max_steps)) + 1):
                 if obs.state not in (GameState.MAIN_HUD_HOME, GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_STARSEA):
                     nav_fix = engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=4)
@@ -351,6 +356,17 @@ class MapBeaconNavigator:
                     "dist_m": cur_dist_m,
                 }
 
+                # Reject sudden 180-degree ghost-trail jumps when we just took a servo step
+                if bcn is not None and steps_since_map_wipe > 0 and last_servo_dir is not None:
+                    cand_dx, cand_dy = bcn[0] - 640, -(bcn[1] - 385)
+                    cand_mag = math.hypot(cand_dx, cand_dy)
+                    if cand_mag > 1.0:
+                        dot = (cand_dx / cand_mag) * last_servo_dir[0] + (cand_dy / cand_mag) * last_servo_dir[1]
+                        if dot < -0.35 and (cur_dist_m is None or cur_dist_m > 3):
+                            # Smear/trail artifact behind us -> force clean black Map refresh instead of walking backwards!
+                            bcn = None
+                            steps_since_map_wipe = 2
+
                 # Check real progress via meter readout OR beacon motion
                 stalled_by_meters = (
                     cur_dist_m is not None
@@ -371,14 +387,14 @@ class MapBeaconNavigator:
                 if bcn is not None:
                     last_beacon = (bcn[0], bcn[1])
 
-                if stall_count >= 2 or steps_since_map_wipe >= 3:
+                if stall_count >= 2 or steps_since_map_wipe >= 2:
                     # Refresh exact pure-black Map GPS (wipes any accumulated cyan trails AND re-aims cleanly!)
                     re_loc = self.locate_and_track_on_map(engine, target_name, category=category)
                     pxy, txy = re_loc.get("player_xy"), re_loc.get("target_xy")
                     if stall_count >= 2 and (not pxy or not txy):
                         dx_base = (bcn[0] - 640) if bcn else 1.0
                         dy_base = (-(bcn[1] - 385)) if bcn else 0.0
-                        engine.backend.move_3d(-dy_base * detour_sign, dx_base * detour_sign, duration_s=1.2)
+                        engine.backend.move_3d(-dy_base * detour_sign, dx_base * detour_sign, duration_s=1.8)
                         detour_sign *= -1
                         step_info["action"] = "detour_and_map_refresh"
                     elif pxy and txy:
@@ -386,9 +402,9 @@ class MapBeaconNavigator:
                         mdy = -(txy[1] - pxy[1])
                         d_map = math.hypot(mdx, mdy)
                         if stall_count >= 2 and d_map > 25:
-                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.0)
+                            engine.backend.move_3d(-mdy * detour_sign, mdx * detour_sign, duration_s=1.8)
                             detour_sign *= -1
-                        dur = max(0.18, min(1.8, (d_map / map_px_per_sec) * 0.90))
+                        dur = max(0.25, min(1.8, (d_map / map_px_per_sec) * 0.85))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
                         step_info["action"] = f"map_gps_refresh({mdx},{mdy},dur={dur:.2f})"
                     else:
@@ -396,16 +412,19 @@ class MapBeaconNavigator:
                     step_info["map_refresh"] = {"player_xy": pxy, "target_xy": txy}
                     stall_count = 0
                     steps_since_map_wipe = 0
+                    last_servo_dir = None
                     prev_frame = None
                 elif bcn is not None:
                     bx, by, _mode = bcn
                     dx = bx - 640
                     dy = -(by - 385)
                     dist = math.hypot(dx, dy)
-                    dur = max(0.20, min(0.65, dist / 460.0))
+                    dur = max(0.32, min(0.85, dist / 380.0))
                     if cur_dist_m is not None and cur_dist_m <= 5:
-                        dur = min(dur, 0.26)
+                        dur = min(dur, 0.35)
                     engine.backend.move_3d(dx, dy, duration_s=dur)
+                    if dist > 1.0:
+                        last_servo_dir = (dx / dist, dy / dist)
                     steps_since_map_wipe += 1
                     step_info["action"] = f"servo({dx},{dy},dur={dur:.2f})"
                 else:
@@ -414,13 +433,14 @@ class MapBeaconNavigator:
                     if pxy and txy:
                         mdx = txy[0] - pxy[0]
                         mdy = -(txy[1] - pxy[1])
-                        dur = max(0.20, min(1.8, (math.hypot(mdx, mdy) / map_px_per_sec) * 0.90))
+                        dur = max(0.25, min(1.8, (math.hypot(mdx, mdy) / map_px_per_sec) * 0.85))
                         engine.backend.move_3d(mdx, mdy, duration_s=dur)
                         step_info["action"] = f"map_gps({mdx},{mdy},dur={dur:.2f})"
                     else:
-                        engine.backend.move_3d(0.7, 0.7, duration_s=0.45)
+                        engine.backend.move_3d(0.7, 0.7, duration_s=0.6)
                         step_info["action"] = "probe_ne"
                     steps_since_map_wipe = 0
+                    last_servo_dir = None
                     prev_frame = None
 
                 trace.append(step_info)
