@@ -907,6 +907,18 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertEqual(nav_rep.phase, "arrived_near_target")
         self.assertEqual(nav_rep.final_distance_m, 2)
 
+        # 23. Memo quest text containing "打开背包...收集材料" MUST still classify as MEMO_QUEST_LOG (not BACKPACK!)
+        obs_memo_bp = clf.classify(
+            np.full((720, 1280, 3), 230, dtype=np.uint8),
+            [
+                OCRBox("主要备忘", (116, 27, 93, 32)),
+                OCRBox("故事备忘", (25, 150, 88, 28)),
+                OCRBox("生活备忘", (26, 271, 87, 28)),
+                OCRBox("打开背包，学习创想卡：粉红工具箱，并收集材料制作。", (658, 292, 460, 19)),
+            ],
+        )
+        self.assertEqual(obs_memo_bp.state, GameState.MEMO_QUEST_LOG)
+
 
 if __name__ == "__main__":
     unittest.main()

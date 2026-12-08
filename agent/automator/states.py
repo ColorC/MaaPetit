@@ -729,6 +729,22 @@ class ScreenClassifier:
                 matched_signals=["wentian_kw"],
             )
 
+        # Memo / Quest Log (uses cream paper background; must precede Backpack & Phone because quest text can mention "打开背包/收集材料"!)
+        if (
+            any(kw in all_text for kw in ("故事备忘", "生活备忘", "主要备忘", "友邻备忘"))
+            or sum(1 for kw in MEMO_KEYWORDS if kw in all_text) >= 2
+        ) and not live_hud_over_ghost:
+            return WorldObservation(
+                state=GameState.MEMO_QUEST_LOG,
+                confidence=0.92,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["memo_kw"],
+            )
+
         # Backpack panel (covers TOP_RIGHT_HUD_ROI when genuinely open; never triggers when top-right HUD is on top)
         if not overlay_blocked_by_hud and (
             any(kw in all_text for kw in ("默认顺序", "便携餐食包"))
@@ -743,22 +759,6 @@ class ScreenClassifier:
                 uid=uid,
                 ocr_count=len(boxes),
                 matched_signals=["backpack_kw"],
-            )
-
-        # Memo / Quest Log (uses cream paper background; must precede Phone & Dialogue!)
-        if (
-            any(kw in all_text for kw in ("故事备忘", "生活备忘", "主要备忘", "友邻备忘"))
-            or sum(1 for kw in MEMO_KEYWORDS if kw in all_text) >= 2
-        ) and not live_hud_over_ghost:
-            return WorldObservation(
-                state=GameState.MEMO_QUEST_LOG,
-                confidence=0.92,
-                location="ui",
-                cursor_locked=False,
-                ping_ms=ping_ms,
-                uid=uid,
-                ocr_count=len(boxes),
-                matched_signals=["memo_kw"],
             )
 
         # 3.5 Phone overlay fallback (when clock wasn't OCR'd but >=3 phone app icons are visible without live HUD)
