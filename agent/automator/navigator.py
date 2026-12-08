@@ -166,7 +166,7 @@ def extract_map_pins(
     raw_player = [
         b
         for b in boxes
-        if "oxyoda" in b.text.strip().lower() and (b.box == (0, 0, 0, 0) or (20 <= b.y < 470 and b.x < 1020))
+        if "oxyoda" in b.text.strip().lower() and (b.box == (0, 0, 0, 0) or (60 <= b.y < 470 and b.x < 940))
     ]
     if frame is not None and frame.ndim == 3 and len(raw_player) >= 1:
         diff_img = (
@@ -195,12 +195,14 @@ def extract_map_pins(
     target_boxes = [
         b
         for b in boxes
-        if match_name and match_name in b.text and (b.box == (0, 0, 0, 0) or (60 <= b.y < 460 and b.x < 950))
+        if match_name
+        and match_name in b.text
+        and (b.box == (0, 0, 0, 0) or (520 <= b.center[0] <= 760 and 240 <= b.center[1] <= 430))
     ]
     player_xy = raw_player[0].center if raw_player else None
     if target_boxes:
         target_xy: tuple[int, int] | None = (target_boxes[0].center[0], target_boxes[0].center[1] + 34)
-    elif fallback_center:
+    elif fallback_center or any(match_name in b.text for b in boxes):
         target_xy = (639, 352)
     else:
         target_xy = None

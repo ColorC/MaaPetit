@@ -1019,7 +1019,10 @@ def cmd_run_facility(args) -> int:
             out = MapBeaconNavigator().walk_to_target(engine, target, category=cat, open_dialogue=open_dlg).to_dict()
         elif args.facility == "talk":
             target = (getattr(args, "target", "") or "莫白").strip()
-            prefs = ("旅行", "星海", "准备", "生态", "烹饪", "料理", "友邻", "亲密", "定居", "种植", "水稻", "聊聊", "聊")
+            prefs = (
+                "感想", "收获", "作物", "收购", "旅行", "星海", "准备", "生态",
+                "烹饪", "料理", "友邻", "亲密", "定居", "种植", "水稻", "聊聊", "聊",
+            )
             out = AutonomousPlayerAgent().talk_and_complete_npc_quest(engine, target, prefer_keywords=prefs)
         elif args.facility == "merchant":
             goal = (getattr(args, "goal", "") or "sell_creatures").strip()
