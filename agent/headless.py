@@ -1023,7 +1023,16 @@ def cmd_run_facility(args) -> int:
                 "感想", "收获", "作物", "收购", "旅行", "星海", "准备", "生态",
                 "烹饪", "料理", "友邻", "亲密", "定居", "种植", "水稻", "聊聊", "聊",
             )
-            out = AutonomousPlayerAgent().talk_and_complete_npc_quest(engine, target, prefer_keywords=prefs)
+            default_quests = {
+                "云果": ("云果的种植小课堂", "故事备忘"),
+                "墨尔斯": ("生态屋建成", "故事备忘"),
+                "格连": ("专业收购作物", "故事备忘"),
+                "艾莎莎尼": ("旅行的准备", "故事备忘"),
+            }
+            q_title, q_tab = default_quests.get(target, ("", "故事备忘"))
+            out = AutonomousPlayerAgent().talk_and_complete_npc_quest(
+                engine, target, prefer_keywords=prefs, quest_title=q_title, quest_tab=q_tab
+            )
         elif args.facility == "merchant":
             goal = (getattr(args, "goal", "") or "sell_creatures").strip()
             merchant_name = (getattr(args, "target", "") or "格连").strip()

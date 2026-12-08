@@ -421,6 +421,7 @@ class MapBeaconNavigator:
         overshoot_level = 0
         flip_toggle = 0
         arrived_near = False
+        near_lockon_attempts = 0
 
         if locked_pill is None:
             for step in range(1, max(1, int(max_steps)) + 1):
@@ -481,22 +482,18 @@ class MapBeaconNavigator:
                         step_info["event"] = "arrived_near_map_target"
                         trace.append(step_info)
                         break
-                    if open_dialogue and map_dist <= 20.0:
+                    if open_dialogue and map_dist <= 20.0 and near_lockon_attempts < 2:
                         # Within ~2m of NPC on Map (nameplate offset <= 2m): lock onto live [NPC] pill via
-                        # cyan beacon micro-step + compact 0.50s spiral without slow Map re-opens!
-                        step_info["event"] = "near_field_lockon_start"
+                        # 1 compact beacon + 6-point micro-spiral without slow Map re-opens!
+                        near_lockon_attempts += 1
+                        step_info["event"] = f"near_field_lockon_start_{near_lockon_attempts}"
                         trace.append(step_info)
                         spiral_vecs: list[tuple[float, float]] = []
                         near_bcn = detect_cyan_beacon(frame, None, boxes=boxes)
                         if near_bcn is not None:
                             spiral_vecs.append((float(near_bcn[0] - 640), float(-(near_bcn[1] - 360))))
-                            spiral_vecs.append((float(near_bcn[0] - 640), float(near_bcn[1] - 360)))
                         spiral_vecs.extend(
-                            [
-                                (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0), (1.0, 0.0),
-                                (0.0, 1.0), (0.0, 1.0), (-1.0, 0.0), (-1.0, 0.0),
-                                (-1.0, 0.0), (0.0, -1.0), (0.0, -1.0), (0.0, -1.0),
-                            ]
+                            [(-1.0, 0.0), (0.0, -1.0), (1.0, 0.0), (1.0, 0.0), (0.0, 1.0), (0.0, 1.0)]
                         )
                         for m_idx, (svx, svy) in enumerate(spiral_vecs, start=1):
                             engine.backend.move_3d(svx, svy, duration_s=0.52)
@@ -512,6 +509,9 @@ class MapBeaconNavigator:
                             })
                             if hit is not None:
                                 locked_pill = hit
+                                break
+                            # If `N米` appeared during micro-step, exit spiral immediately so V5 dist_m homing takes over!
+                            if extract_beacon_distance_m(boxes) is not None:
                                 break
                         if locked_pill is not None:
                             break

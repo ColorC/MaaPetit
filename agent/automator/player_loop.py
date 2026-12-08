@@ -261,19 +261,31 @@ class AutonomousPlayerAgent:
         npc_name: str,
         *,
         prefer_keywords: Sequence[str] = (),
+        quest_title: str = "",
+        quest_tab: str = "故事备忘",
         max_dialogue_steps: int = 32,
     ) -> dict[str, Any]:
-        """Walk to `npc_name` via Map + Cyan Beacon and safely complete a quest conversation.
+        """Walk to `npc_name` via Map + Quest `N米` Beacon and safely complete a quest conversation.
 
-        Uses dialogue-ROI frame-diff + ghost-choice de-duplication so Android 12's un-cleared
-        background buffer never terminates a live conversation prematurely or clicks a ghost choice forever.
+        When `quest_title` is provided, tracks it in `备忘录` (`开始追踪`) first so the game turns on
+        the live 3D `N米` distance counter directly on the NPC's 3D body for V5 closed-loop homing.
         """
         import cv2
         import numpy as np
 
+        tracked_quest = False
+        if quest_title:
+            tracked_quest = self.track_quest_in_memo(engine, quest_title, tab=quest_tab)
+
         nav = self.navigator.walk_to_target(engine, npc_name, open_dialogue=True)
         if not nav.ok:
-            return {"ok": False, "npc": npc_name, "phase": nav.phase, "nav": nav.to_dict()}
+            return {
+                "ok": False,
+                "npc": npc_name,
+                "tracked_quest": tracked_quest,
+                "phase": nav.phase,
+                "nav": nav.to_dict(),
+            }
 
         chosen: list[str] = []
         avoid_shop_menus = ("房屋服务", "买东西", "卖东西", "商店")
