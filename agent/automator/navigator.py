@@ -382,6 +382,7 @@ class MapBeaconNavigator:
         prev_bcn_xy: tuple[int, int] | None = None
         no_progress_streak = 0
         static_clamp_streak = 0
+        overshoot_level = 0
         flip_toggle = 0
 
         if locked_pill is None:
@@ -454,6 +455,7 @@ class MapBeaconNavigator:
                             static_clamp_streak = 0
                     else:
                         static_clamp_streak = 0
+                old_bcn_xy = prev_bcn_xy
                 if cur_dist_m is not None:
                     prev_dist_m = cur_dist_m
                     last_dist_m = cur_dist_m
@@ -482,6 +484,7 @@ class MapBeaconNavigator:
                     last_move = (mx / mmag, my / mmag)
 
                     if cur_dist_m is not None:
+                        overshoot_level = 0
                         if cur_dist_m >= 12:
                             dur = min(2.4, 0.45 + cur_dist_m * 0.14)
                         elif cur_dist_m >= 6:
@@ -491,7 +494,12 @@ class MapBeaconNavigator:
                         else:
                             dur = 0.72
                     else:
-                        dur = 1.25
+                        # Binary-search step halving when beacon flips across screen center X (overshoot!)
+                        if old_bcn_xy is not None and ((old_bcn_xy[0] - 640.0) * (bcn[0] - 640.0) < -4000.0):
+                            overshoot_level = min(3, overshoot_level + 1)
+                        else:
+                            overshoot_level = max(0, overshoot_level - 1)
+                        dur = (1.25, 0.78, 0.56, 0.44)[overshoot_level]
                     engine.backend.move_3d(mx, my, duration_s=dur)
                     step_info["action"] = f"homing({mx:.1f},{my:.1f},m={cur_dist_m},dur={dur:.2f})"
                 else:
