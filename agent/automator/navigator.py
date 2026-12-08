@@ -443,6 +443,15 @@ class MapBeaconNavigator:
                 if step > 1:
                     if prev_dist_m is not None:
                         frame, boxes, obs = _wipe_black_hud()
+                        if extract_beacon_distance_m(boxes) is None:
+                            # `N米` disappeared after being visible -> refresh live Map GPS (never reuse stale cur_map_pxy!)
+                            re_loc = self.locate_and_track_on_map(engine, target_name, category=category, click_find=False)
+                            if re_loc.get("ok"):
+                                cur_map_pxy = re_loc.get("player_xy")
+                                cur_map_txy = re_loc.get("target_xy") or cur_map_txy
+                            else:
+                                cur_map_pxy = None
+                            frame, boxes, obs = engine.observe()
                     else:
                         re_loc = self.locate_and_track_on_map(engine, target_name, category=category, click_find=False)
                         if re_loc.get("ok"):
