@@ -368,7 +368,9 @@ class MapBeaconNavigator:
         dy_sign = 1.0
         last_move: tuple[float, float] = (0.0, 1.0)
         prev_dist_m: int | None = None
+        prev_bcn_xy: tuple[int, int] | None = None
         no_progress_streak = 0
+        static_clamp_streak = 0
         flip_toggle = 0
 
         if locked_pill is None:
@@ -406,8 +408,9 @@ class MapBeaconNavigator:
                     "signs": [dx_sign, dy_sign],
                 }
 
-                # Closed-loop gradient feedback on scalar `dist_m`
+                # Closed-loop gradient feedback on scalar `dist_m` (or bottom-clamped / static beacon when `dist_m` is hidden)
                 if cur_dist_m is not None and prev_dist_m is not None:
+                    static_clamp_streak = 0
                     if cur_dist_m > prev_dist_m:
                         # Distance got larger -> flip the dominant axis sign!
                         if flip_toggle % 2 == 0:
@@ -421,9 +424,26 @@ class MapBeaconNavigator:
                         no_progress_streak += 1
                     else:
                         no_progress_streak = 0
+                elif cur_dist_m is None and bcn is not None:
+                    # Off-screen targets behind the camera clamp to bottom edge (y>=565) with no `N米` text!
+                    clamped_or_stuck = bcn[1] >= 565 or (
+                        prev_bcn_xy is not None and math.hypot(bcn[0] - prev_bcn_xy[0], bcn[1] - prev_bcn_xy[1]) < 45
+                    )
+                    if clamped_or_stuck:
+                        static_clamp_streak += 1
+                        if static_clamp_streak == 2:
+                            dy_sign *= -1.0
+                            step_info["flipped_signs_on_clamp"] = [dx_sign, dy_sign]
+                        elif static_clamp_streak >= 4:
+                            no_progress_streak = 2  # trigger perpendicular obstacle bypass
+                            static_clamp_streak = 0
+                    else:
+                        static_clamp_streak = 0
                 if cur_dist_m is not None:
                     prev_dist_m = cur_dist_m
                     last_dist_m = cur_dist_m
+                if bcn is not None:
+                    prev_bcn_xy = (bcn[0], bcn[1])
 
                 if no_progress_streak >= 2:
                     # Physical obstacle (campfire/tent/tree/fence) -> perpendicular detour + forward

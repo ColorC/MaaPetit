@@ -163,8 +163,8 @@ class FarmingFacility:
             if spiral_sweep and sweep_idx < len(sweep_dirs):
                 dx, dy = sweep_dirs[sweep_idx]
                 sweep_idx += 1
-                engine.backend.move_3d(float(dx), float(dy), duration_s=0.55)
-                engine.backend.sleep(0.25)
+                engine.backend.move_3d(float(dx), float(dy), duration_s=0.90)
+                engine.backend.sleep(0.30)
                 continue
             break
         return {"ok": True, "actions_count": len(actions), "actions": actions}
