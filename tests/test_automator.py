@@ -792,6 +792,23 @@ class GameplayFacilitiesTests(unittest.TestCase):
         self.assertIsNotNone(map_path)
         self.assertEqual(map_path[0].action, "press:menu")
 
+        # 18. Live Phone with active clock header rendered over ghosted Memo ("故事备忘") MUST classify as PHONE_MENU!
+        obs_phone_over_memo = clf.classify(
+            None,
+            [
+                OCRBox("22:33", (150, 52, 65, 22)),
+                OCRBox("故事备忘", (25, 150, 75, 25)),
+                OCRBox("奇物商城", (160, 220, 70, 20)),
+                OCRBox("星海唤舟", (270, 220, 70, 20)),
+                OCRBox("万象收藏", (160, 350, 70, 20)),
+            ],
+        )
+        self.assertEqual(obs_phone_over_memo.state, GameState.PHONE_MENU)
+
+        # 19. Smeared beacon trails ("9米米米") MUST be ignored by extract_beacon_distance_m!
+        self.assertIsNone(extract_beacon_distance_m([OCRBox("9米米米米0米", (750, 540, 120, 22))]))
+        self.assertEqual(extract_beacon_distance_m([OCRBox("9米米米米", (750, 540, 120, 22)), OCRBox("11米", (830, 140, 42, 20))]), 11)
+
 
 if __name__ == "__main__":
     unittest.main()

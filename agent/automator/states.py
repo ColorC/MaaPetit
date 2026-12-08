@@ -286,6 +286,9 @@ def extract_beacon_distance_m(boxes: Sequence[OCRBox]) -> int | None:
     for b in boxes:
         if b.box != (0, 0, 0, 0) and not b.in_roi((180, 95, 1020, 560)):
             continue
+        if b.text.count("米") > 1:
+            # Ignore accumulated ghost trails like "9米米米米" that corrupt digits into false 0米
+            continue
         for m in _DISTANCE_M_RE.finditer(b.text):
             v = int(m.group(1))
             if 0 <= v <= 500:
@@ -571,6 +574,25 @@ class ScreenClassifier:
                 matched_signals=["live_dialogue_choice_pills"],
             )
 
+        # 3.45 Live Phone overlay WITH active clock header (`phone_header_live`) sits on top of ghosted Memo/Wentian
+        # right after closing a Phone app (`05_after_memo.png`), so check it before Memo/Wentian/Backpack!
+        if has_coords:
+            phone_roi_text = " | ".join(b.text for b in boxes if b.in_roi((100, 100, 520, 560)))
+            phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in phone_roi_text]
+        else:
+            phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in all_text]
+        if phone_header_live and len(phone_hits) >= 3 and not cursor_locked:
+            return WorldObservation(
+                state=GameState.PHONE_MENU,
+                confidence=0.95,
+                location="ui",
+                cursor_locked=False,
+                ping_ms=ping_ms,
+                uid=uid,
+                ocr_count=len(boxes),
+                matched_signals=["live_phone_header:" + ",".join(phone_hits[:4])],
+            )
+
         # Merchant Sell / Buy panel (格连商店 / 买东西 / 选择出售物品 — must precede generic Backpack!)
         if not overlay_blocked_by_hud and (
             any(kw in all_text for kw in ("选择出售物品", "确认出售", "全部出售"))
@@ -658,12 +680,7 @@ class ScreenClassifier:
                 matched_signals=["memo_kw"],
             )
 
-        # 3.5 Phone overlay (must precede single-app labels since Phone shows multiple app names inside the phone frame)
-        if has_coords:
-            phone_roi_text = " | ".join(b.text for b in boxes if b.in_roi((100, 100, 520, 560)))
-            phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in phone_roi_text]
-        else:
-            phone_hits = [lbl for lbl in PHONE_APP_LABELS if lbl in all_text]
+        # 3.5 Phone overlay fallback (when clock wasn't OCR'd but >=3 phone app icons are visible without live HUD)
         if len(phone_hits) >= 3 and not cursor_locked and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.PHONE_MENU,
