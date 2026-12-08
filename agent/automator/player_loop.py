@@ -230,13 +230,38 @@ class AutonomousPlayerAgent:
         engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=5)
         return entries
 
+    def track_quest_in_memo(self, engine: StateMachineEngine, title: str, tab: str = "故事备忘") -> bool:
+        """Open 备忘录, select `title`, click `开始追踪` if not already tracked, and return to HUD."""
+        nav = engine.navigate_to(GameState.MEMO_QUEST_LOG, max_steps=6)
+        if not nav.ok:
+            return False
+        tab_pt = MEMO_STORY_TAB if tab == "故事备忘" else MEMO_LIFE_TAB
+        engine.backend.click(*tab_pt, post_delay=0.9)
+        _, boxes, _ = engine.observe()
+        card = next((b for b in boxes if title in b.text and (b.box == (0, 0, 0, 0) or b.in_roi(MEMO_LEFT_LIST_ROI))), None)
+        tracked = False
+        if card is not None and card.box != (0, 0, 0, 0):
+            engine.backend.click(*card.center, post_delay=0.8)
+            _, d_boxes, _ = engine.observe()
+            start_btn = next(
+                (b for b in d_boxes if "开始追踪" in b.text and (b.box == (0, 0, 0, 0) or b.in_roi((900, 560, 360, 140)))),
+                None,
+            )
+            if start_btn is not None:
+                engine.backend.click(*start_btn.center, post_delay=0.8)
+                tracked = True
+            elif any("取消追踪" in b.text for b in d_boxes):
+                tracked = True
+        engine.navigate_to(GameState.MAIN_HUD_HOME, max_steps=5)
+        return tracked
+
     def talk_and_complete_npc_quest(
         self,
         engine: StateMachineEngine,
         npc_name: str,
         *,
         prefer_keywords: Sequence[str] = (),
-        max_dialogue_steps: int = 18,
+        max_dialogue_steps: int = 32,
     ) -> dict[str, Any]:
         """Walk to `npc_name` via Map + Cyan Beacon and safely complete a quest conversation."""
         nav = self.navigator.walk_to_target(engine, npc_name, open_dialogue=True)
@@ -246,6 +271,10 @@ class AutonomousPlayerAgent:
         chosen: list[str] = []
         for step in range(max(1, int(max_dialogue_steps))):
             frame, boxes, obs = engine.observe()
+            skip_box = StateMachineEngine._find_tutorial_skip_box(boxes)
+            if skip_box is not None:
+                engine.backend.click(*skip_box.center, post_delay=0.8)
+                continue
             if obs.state == GameState.REWARD_POPUP:
                 engine.backend.click(640, 675, post_delay=0.7)
                 continue
@@ -268,7 +297,7 @@ class AutonomousPlayerAgent:
                     engine.backend.click(*picked.center, post_delay=1.1)
                     continue
                 # Only exit choices remain -> tap safe exit / close
-                exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事"))), None)
+                exit_opt = next((p for p in pills if any(k in p.text for k in ("再见", "先不了", "没什么事", "下次再来"))), None)
                 if exit_opt is not None:
                     engine.backend.click(*exit_opt.center, post_delay=1.0)
                     break
@@ -334,7 +363,8 @@ class AutonomousPlayerAgent:
             if executed >= max(1, int(max_goals)):
                 break
             if q.action_kind == "harvest_crops":
-                # Walk toward 云果 / farmland and sweep-harvest mature crops, then re-check 问田
+                # Track harvest quest in Memo, walk toward 云果 / farmland and sweep-harvest mature crops, then re-check 问田
+                tracked = self.track_quest_in_memo(engine, q.title, tab=q.tab)
                 nav_res = self.navigator.walk_to_target(
                     engine, q.target_npc or "云果", open_dialogue=False, max_steps=14
                 )
@@ -344,7 +374,7 @@ class AutonomousPlayerAgent:
                     {
                         "goal": q.title,
                         "kind": q.action_kind,
-                        "result": {"nav": nav_res.to_dict(), "sweep": sweep, "wentian_after": after_farm},
+                        "result": {"tracked": tracked, "nav": nav_res.to_dict(), "sweep": sweep, "wentian_after": after_farm},
                     }
                 )
                 executed += 1
@@ -358,7 +388,20 @@ class AutonomousPlayerAgent:
                 actions_taken.append({"goal": q.title, "kind": q.action_kind, "result": res.to_dict()})
                 executed += 1
             elif q.action_kind == "talk_npc" and q.target_npc:
-                prefs = ("友邻", "亲密", "定居", "聊", q.title[:4])
+                prefs = (
+                    q.title[:4],
+                    "旅行",
+                    "星海",
+                    "准备",
+                    "生态",
+                    "烹饪",
+                    "料理",
+                    "友邻",
+                    "亲密",
+                    "定居",
+                    "聊聊",
+                    "聊",
+                )
                 res = self.talk_and_complete_npc_quest(engine, q.target_npc, prefer_keywords=prefs)
                 actions_taken.append({"goal": q.title, "kind": q.action_kind, "result": res})
                 executed += 1

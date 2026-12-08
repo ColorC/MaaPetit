@@ -91,18 +91,18 @@ def build_default_state_graph() -> StateGraph:
     edges.append(TransitionEdge(GameState.MAIN_HUD_BAZAAR, GameState.BAZAAR_GUIDE, "press:bazaar_guide", "press_key", 1, "F5 打开街市导览"))
     edges.append(TransitionEdge(GameState.MAIN_HUD_BAZAAR, GameState.MAIN_HUD_HOME, "click_text:离开", "click_ui", 2, "离开星空街市回家园"))
 
-    # Phone Menu -> All Phone Apps (calibrated against live Android 1280x720 captures)
+    # Phone Menu -> All Phone Apps (OCR-first with calibrated Android 1280x720 fallback `@x,y`)
     phone_app_routes = (
         (GameState.MAIL_BOX, "click:434,652", "打开飞件箱"),
-        (GameState.ACTIVITY_CENTER, "click_text:活动中心", "打开活动中心"),
-        (GameState.FOOTPRINTS_BOOK, "click_text:络米足迹", "打开络米足迹"),
-        (GameState.ENCYCLOPEDIA, "click_text:万象收藏", "打开万象收藏"),
-        (GameState.SHOP_CURIO, "click_text:奇物商城", "打开奇物商城"),
-        (GameState.STAR_EXPRESS, "click_text:星订单", "打开星订单"),
-        (GameState.WENTIAN_FARMING, "click_text:问田", "打开问田种植面板"),
+        (GameState.ACTIVITY_CENTER, "click_text:活动中心@414,200", "打开活动中心"),
+        (GameState.FOOTPRINTS_BOOK, "click_text:络米足迹@522,200", "打开络米足迹"),
+        (GameState.ENCYCLOPEDIA, "click_text:万象收藏@200,328", "打开万象收藏"),
+        (GameState.SHOP_CURIO, "click_text:奇物商城@200,200", "打开奇物商城"),
+        (GameState.STAR_EXPRESS, "click_text:星订单@308,455", "打开星订单"),
+        (GameState.WENTIAN_FARMING, "click_text:问田@200,455", "打开问田种植面板"),
         (GameState.MAP_OVERLAY, "click:308,560", "打开地图"),
-        (GameState.MEMO_QUEST_LOG, "click_text:备忘录", "打开备忘录"),
-        (GameState.HOMESTEAD_BUILD_MODE, "click_text:小栖地|星球建设", "进入小栖地/星球建设"),
+        (GameState.MEMO_QUEST_LOG, "click_text:备忘录@414,455", "打开备忘录"),
+        (GameState.HOMESTEAD_BUILD_MODE, "click_text:小栖地|星球建设@522,455", "进入小栖地/星球建设"),
         (GameState.HOMESTEAD_CATALOG, "click_text:米友家装", "打开米友家装/家具目录"),
         (GameState.CRAFTING_STATION, "click:200,560", "打开创想卡集"),
     )
@@ -155,6 +155,7 @@ def build_default_state_graph() -> StateGraph:
     edges.append(TransitionEdge(GameState.PRECISION_FARMING, GameState.MAIN_HUD_HOME, "click:1214,46", "click_ui", 1, "退出精准种植模式回主界面"))
     edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "click:78,70", "click_ui", 1, "点击手机关闭按钮"))
     edges.append(TransitionEdge(GameState.PHONE_MENU, GameState.MAIN_HUD_HOME, "press:phone_close", "press_key", 1, "关闭手机回主界面"))
+    edges.append(TransitionEdge(GameState.UNKNOWN, GameState.MAIN_HUD_HOME, "click:1214,46", "click_ui", 3, "关闭未知覆盖页返回主界面"))
 
     return StateGraph(edges)
 
@@ -271,9 +272,20 @@ class StateMachineEngine:
                     return ok, f"exit_dialogue_bottom({last.text.strip()})"
             return self.backend.click(640, 600, post_delay=settle), "exit_dialogue_tap_fallback"
         if act.startswith("click_text:"):
-            aliases = [t.strip() for t in act.split(":", 1)[1].split("|") if t.strip()]
+            spec = act.split(":", 1)[1]
+            fallback_xy: tuple[int, int] | None = None
+            if "@" in spec:
+                spec, xy_part = spec.rsplit("@", 1)
+                fx, fy = xy_part.split(",", 1)
+                fallback_xy = (int(fx), int(fy))
+            aliases = [t.strip() for t in spec.split("|") if t.strip()]
             hit = next((b for t in aliases for b in boxes if t in b.text), None)
             if hit is None:
+                if fallback_xy is not None:
+                    return (
+                        self.backend.click(fallback_xy[0], fallback_xy[1], post_delay=settle),
+                        f"click_text_fallback({'|'.join(aliases)}@{fallback_xy[0]},{fallback_xy[1]})",
+                    )
                 return False, f"ocr_not_found({'|'.join(aliases)})"
             cx, cy = hit.center
             return self.backend.click(cx, cy, post_delay=settle), f"click_text({hit.text.strip()}@{cx},{cy})"

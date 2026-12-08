@@ -511,7 +511,9 @@ class ScreenClassifier:
             _CLOCK_RE.match(b.text.strip()) and (not has_coords or b.in_roi((110, 30, 180, 85)))
             for b in boxes
         )
-        phone_header_live = phone_clock_present
+        # On live PHONE_MENU, the opaque dark close 'X' at (78,70) physically clips the HUD ping area (33..94,72..91);
+        # when Phone closes back to MAIN_HUD_HOME, live `ping_ms` renders on top while the Phone clock can stay ghosted!
+        phone_header_live = phone_clock_present and ping_ms is None
         tracked_quest_early = _extract_quest_hud(boxes)
         quest_has_progress = bool(
             tracked_quest_early is not None
@@ -716,9 +718,10 @@ class ScreenClassifier:
                 ocr_count=len(boxes),
                 matched_signals=["activity_center_kw"],
             )
-        if (any(kw in all_text for kw in ("足迹手册", "每日足迹")) or (
-            "络米足迹" in all_text and not cursor_locked and "背包" not in all_text
-        )) and not live_hud_over_ghost:
+        if (
+            any(kw in all_text for kw in ("足迹手册", "每日足迹", "拾光之路", "鱼的足迹", "虫的足迹", "足迹任务", "今日足迹"))
+            or ("络米足迹" in all_text and not cursor_locked and "背包" not in all_text)
+        ) and not live_hud_over_ghost:
             return WorldObservation(
                 state=GameState.FOOTPRINTS_BOOK,
                 confidence=0.91,

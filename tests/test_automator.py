@@ -708,6 +708,69 @@ class GameplayFacilitiesTests(unittest.TestCase):
         obs_trail = clf.classify(trail_frame, [OCRBox("遥望星空", (634, 573, 84, 23)), OCRBox("UID: 104895187", (1122, 701, 119, 17))])
         self.assertEqual(obs_trail.state, GameState.MAIN_HUD_HOME)
 
+        # 11. Ghosted Phone clock "10:29" + live "68ms" ping -> MAIN_HUD_HOME (never stuck in PHONE_MENU!)
+        obs_ghost_phone_clock = clf.classify(
+            None,
+            [
+                OCRBox("68ms", (34, 72, 55, 19)),
+                OCRBox("10:29", (150, 52, 65, 22)),
+                OCRBox("奇物商城", (160, 220, 70, 20)),
+                OCRBox("星海唤舟", (270, 220, 70, 20)),
+                OCRBox("万象收藏", (160, 350, 70, 20)),
+                OCRBox("小栖地", (485, 455, 65, 20)),
+                OCRBox("UID: 104895187", (1122, 701, 119, 17)),
+            ],
+        )
+        self.assertEqual(obs_ghost_phone_clock.state, GameState.MAIN_HUD_HOME)
+
+        # 12. Footprints book recognition via 拾光之路 / 鱼的足迹 + UNKNOWN recovery edge
+        obs_fp = clf.classify(None, [OCRBox("01", (215, 112, 30, 24)), OCRBox("鱼的足迹", (300, 108, 90, 24)), OCRBox("拾光之路", (300, 136, 90, 22))])
+        self.assertEqual(obs_fp.state, GameState.FOOTPRINTS_BOOK)
+        g_unk = build_default_state_graph()
+        self.assertIsNotNone(g_unk.find_path(GameState.UNKNOWN, GameState.MAIN_HUD_HOME, capabilities=describe_transport("adb_touch")))
+
+        # 13. click_text@x,y coordinate fallback when OCR misses "问田" label on Phone
+        wentian_box = {"opened": False}
+
+        def wt_action(kind, arg):
+            if kind == "click" and arg == (200, 455):
+                wentian_box["opened"] = True
+
+        def wt_ocr(_f):
+            if wentian_box["opened"]:
+                return [OCRBox("种植能力", (120, 40, 90, 26)), OCRBox("种植课题", (220, 180, 90, 26))]
+            return [
+                OCRBox("10:30", (150, 52, 65, 22)),
+                OCRBox("奇物商城", (160, 220, 70, 20)),
+                OCRBox("星海唤舟", (270, 220, 70, 20)),
+                OCRBox("万象收藏", (160, 350, 70, 20)),
+            ]
+
+        wt_res = StateMachineEngine(FakeFullBackend(wt_action), wt_ocr).navigate_to(GameState.WENTIAN_FARMING, max_steps=4)
+        self.assertTrue(wt_res.ok)
+        self.assertTrue(wentian_box["opened"])
+
+        # 14. Zero-spend sign-in card detection (树下七日七盏茶 x1/x2/x3 cards) + anti-spend guard
+        from automator.event_facility import find_safe_signin_cards
+
+        free_cards = find_safe_signin_cards(
+            [
+                OCRBox("树下七日七盏茶", (980, 88, 220, 34)),
+                OCRBox("x1", (795, 515, 32, 22)),
+                OCRBox("x2", (922, 515, 32, 22)),
+                OCRBox("x3", (1165, 650, 32, 22)),
+            ]
+        )
+        self.assertEqual([c.text for c in free_cards], ["x1", "x2", "x3"])
+        paid_cards = find_safe_signin_cards([OCRBox("补签", (800, 520, 50, 24)), OCRBox("x2", (922, 515, 32, 22))])
+        self.assertEqual(paid_cards, [])
+
+        # 15. Settled neighbor name positioned higher on Map card (y=260) matches MAP_CARD_ROI
+        from automator.navigator import MapBeaconNavigator
+
+        nav_chk = MapBeaconNavigator()
+        self.assertTrue(nav_chk._matches_card([OCRBox("云果", (1075, 265, 56, 26)), OCRBox("每日闲聊", (1055, 390, 90, 24))], "云果"))
+
 
 if __name__ == "__main__":
     unittest.main()

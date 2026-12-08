@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import re
 from typing import Any, Sequence
 
 from .state_machine import StateMachineEngine
@@ -9,6 +10,8 @@ from .states import GameState, OCRBox
 
 EVENTS_SIDEBAR_ROI = (15, 150, 285, 500)
 EVENTS_CONTENT_ROI = (280, 95, 985, 600)
+SIGNIN_CARDS_ROI = (730, 405, 520, 295)
+_SIGNIN_QTY_RE = re.compile(r"^[x×X]\s*(\d+)$")
 
 SAFE_CLAIM_KEYWORDS = ("一键领取", "全部领取", "领取全部", "立即领取", "免费领取", "领取奖励", "签到", "领奖", "领取")
 HARD_FORBID_KEYWORDS = ("补签", "购买", "充值", "祈愿", "抽取", "十连", "单抽", "解锁进阶", "开通", "¥", "￥", "已领取", "已签到", "已售罄")
@@ -65,6 +68,23 @@ def find_safe_claim_button(boxes: Sequence[OCRBox], *, roi: tuple[int, int, int,
                 continue
             return b
     return None
+
+
+def find_safe_signin_cards(boxes: Sequence[OCRBox], *, roi: tuple[int, int, int, int] = SIGNIN_CARDS_ROI) -> list[OCRBox]:
+    """Return clickable zero-spend sign-in reward cards (e.g. `树下七日七盏茶` `x1`/`x2`/`x3` cards)."""
+    all_text = " ".join(b.text.strip() for b in boxes if b.text.strip())
+    if any(bad in all_text for bad in ("补签", "购买", "充值", "直购", "¥", "￥")):
+        return []
+    has_coords = any(b.box != (0, 0, 0, 0) for b in boxes)
+    cards: list[OCRBox] = []
+    for b in sorted(boxes, key=lambda item: (item.y, item.x)):
+        txt = b.text.strip()
+        if not _SIGNIN_QTY_RE.match(txt):
+            continue
+        if has_coords and not b.in_roi(roi):
+            continue
+        cards.append(b)
+    return cards
 
 
 class EventAutomationFacility:
@@ -139,6 +159,26 @@ class EventAutomationFacility:
                         engine.backend.click(bx, by, post_delay=0.75)
                         tab_claims += 1
                         total_claims += 1
+                    # Card-based zero-spend sign-in tabs (e.g. 树下七日七盏茶: cards labeled x1/x2/x3 with no "领取" text)
+                    if tab.category == "sign_in" and tab_claims == 0:
+                        _, s_boxes, s_obs = engine.observe()
+                        if s_obs.state == GameState.REWARD_POPUP:
+                            engine.backend.click(640, 675, post_delay=0.5)
+                            _, s_boxes, _ = engine.observe()
+                        for card in find_safe_signin_cards(s_boxes)[:7]:
+                            cx_card, cy_card = card.center
+                            # Tap the card body slightly above the bottom "x1"/"x2" label
+                            tap_y = max(430, cy_card - 40) if card.box != (0, 0, 0, 0) else cy_card
+                            engine.backend.click(cx_card, tap_y, post_delay=0.8)
+                            _, after_boxes, after_obs = engine.observe()
+                            if after_obs.state == GameState.REWARD_POPUP:
+                                engine.backend.click(640, 675, post_delay=0.6)
+                                tab_claims += 1
+                                total_claims += 1
+                                break
+                            # Dismiss any item-detail preview popover safely
+                            if any(kw in " ".join(b.text for b in after_boxes) for kw in ("获取途径", "物品详情")):
+                                engine.backend.click(400, 360, post_delay=0.4)
                 visited.append({**tab.to_dict(), "claims": tab_claims})
             if engine.backend.capabilities.can_drag_ui:
                 engine.backend.drag(140, 560, 140, 210, duration_ms=320, post_delay=0.5)
