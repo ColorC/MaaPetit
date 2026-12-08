@@ -329,11 +329,29 @@ def detect_dialogue_choice_pills(
     roi: tuple[int, int, int, int] = (820, 80, 440, 420),
 ) -> list[OCRBox]:
     """Detect live right-hand dialogue choice pills (yellow highlighted or dark charcoal)."""
-    ignore = {"活动中心", "星海唤舟", "星海喚舟", "络米足迹", "星湾", "背包", "新", "区域负荷显示", "寻找", "取消寻找"}
+    ignore = {
+        "活动中心",
+        "星海唤舟",
+        "星海喚舟",
+        "络米足迹",
+        "星湾",
+        "背包",
+        "新",
+        "区域负荷显示",
+        "寻找",
+        "取消寻找",
+        "永久",
+        "推荐",
+        "限时",
+        "活动说明",
+        "树下七日七盏茶",
+        "种星成长礼",
+    }
     pills: list[OCRBox] = []
     for b in sorted(boxes, key=lambda item: (item.y, item.x)):
         txt = b.text.strip()
-        if len(txt) < 2 or len(txt) > 20 or txt in ignore or "UID" in txt.upper():
+        cjk_count = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
+        if len(txt) < 2 or len(txt) > 20 or cjk_count < 2 or txt in ignore or "UID" in txt.upper():
             continue
         if b.box != (0, 0, 0, 0) and not b.in_roi(roi):
             continue
@@ -528,13 +546,18 @@ class ScreenClassifier:
         )
         overlay_blocked_by_hud = live_hud_backpack_icon or (has_coords and top_right_hud_hits >= 2)
 
-        # Live right-side NPC dialogue choice pills (hidden when top-right HUD or live ping HUD is active on overworld!)
+        # Live right-side NPC dialogue choice pills (hidden when top-right HUD, live ping HUD, or fullscreen Activity/Footprints/Mail is active!)
+        fullscreen_non_dialogue = any(
+            kw in all_text
+            for kw in ("树下七日七盏茶", "种星成长礼", "致种星人的一封信", "好星友就这么搭", "足迹手册", "飞件箱")
+        )
         live_choice_pills = detect_dialogue_choice_pills(frame, boxes) if has_coords else []
         if (
             len(live_choice_pills) >= 2
             and not cursor_locked
             and not live_hud_over_ghost
             and not overlay_blocked_by_hud
+            and not fullscreen_non_dialogue
         ):
             return WorldObservation(
                 state=GameState.DIALOGUE_CHOICE,

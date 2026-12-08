@@ -771,6 +771,20 @@ class GameplayFacilitiesTests(unittest.TestCase):
         nav_chk = MapBeaconNavigator()
         self.assertTrue(nav_chk._matches_card([OCRBox("云果", (1075, 265, 56, 26)), OCRBox("每日闲聊", (1055, 390, 90, 24))], "云果"))
 
+        # 16. 树下七日七盏茶 ("永久" + "02" + "03") MUST classify as ACTIVITY_CENTER (never DIALOGUE_CHOICE!)
+        obs_events = clf.classify(
+            None,
+            [
+                OCRBox("活动中心", (84, 15, 88, 30)),
+                OCRBox("树下七日七盏茶", (92, 176, 146, 26)),
+                OCRBox("永久", (1128, 132, 54, 29)),
+                OCRBox("02", (892, 428, 24, 18)),
+                OCRBox("03", (1009, 428, 24, 18)),
+                OCRBox("x2", (916, 513, 40, 30)),
+            ],
+        )
+        self.assertEqual(obs_events.state, GameState.ACTIVITY_CENTER)
+
 
 if __name__ == "__main__":
     unittest.main()
