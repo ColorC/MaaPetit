@@ -481,6 +481,41 @@ class MapBeaconNavigator:
                         step_info["event"] = "arrived_near_map_target"
                         trace.append(step_info)
                         break
+                    if open_dialogue and map_dist <= 20.0:
+                        # Within ~2m of NPC on Map (nameplate offset <= 2m): lock onto live [NPC] pill via
+                        # cyan beacon micro-step + compact 0.50s spiral without slow Map re-opens!
+                        step_info["event"] = "near_field_lockon_start"
+                        trace.append(step_info)
+                        spiral_vecs: list[tuple[float, float]] = []
+                        near_bcn = detect_cyan_beacon(frame, None, boxes=boxes)
+                        if near_bcn is not None:
+                            spiral_vecs.append((float(near_bcn[0] - 640), float(-(near_bcn[1] - 360))))
+                            spiral_vecs.append((float(near_bcn[0] - 640), float(near_bcn[1] - 360)))
+                        spiral_vecs.extend(
+                            [
+                                (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0), (1.0, 0.0),
+                                (0.0, 1.0), (0.0, 1.0), (-1.0, 0.0), (-1.0, 0.0),
+                                (-1.0, 0.0), (0.0, -1.0), (0.0, -1.0), (0.0, -1.0),
+                            ]
+                        )
+                        for m_idx, (svx, svy) in enumerate(spiral_vecs, start=1):
+                            engine.backend.move_3d(svx, svy, duration_s=0.52)
+                            engine.backend.sleep(0.28)
+                            frame, boxes, obs = engine.observe()
+                            pills = detect_dark_interact_pills(frame, boxes)
+                            hit = next((p for p in pills if target_name in p.text), None)
+                            trace.append({
+                                "step": step,
+                                "near_micro": m_idx,
+                                "vec": [round(svx, 1), round(svy, 1)],
+                                "pills": [p.text.strip() for p in pills],
+                            })
+                            if hit is not None:
+                                locked_pill = hit
+                                break
+                        if locked_pill is not None:
+                            break
+                        continue
                     if prev_map_dist is not None and (prev_map_dist - map_dist) < 10.0 and map_dist > 26.0:
                         map_stall_streak += 1
                     else:
